@@ -1,0 +1,215 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 60;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		A10000000000000000000001 /* OximiterApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000001; };
+		A10000000000000000000002 /* Book.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000002; };
+		A10000000000000000000003 /* PDFCanvas.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000003; };
+		A10000000000000000000004 /* ReadingStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000004; };
+		A10000000000000000000005 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000005; };
+		A10000000000000000000006 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000006; };
+		A10000000000000000000007 /* liboximiter.a in Frameworks */ = {isa = PBXBuildFile; fileRef = B10000000000000000000007; };
+		A10000000000000000000008 /* FindInPDF.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000D; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		B10000000000000000000001 /* OximiterApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OximiterApp.swift; sourceTree = "<group>"; };
+		B10000000000000000000002 /* Book.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Book.swift; sourceTree = "<group>"; };
+		B10000000000000000000003 /* PDFCanvas.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PDFCanvas.swift; sourceTree = "<group>"; };
+		B10000000000000000000004 /* ReadingStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReadingStore.swift; sourceTree = "<group>"; };
+		B10000000000000000000005 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		B10000000000000000000006 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		B10000000000000000000007 /* liboximiter.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; path = liboximiter.a; sourceTree = DERIVED_FILE_DIR; };
+		B10000000000000000000008 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		B10000000000000000000009 /* Bridge.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Bridge.h; sourceTree = "<group>"; };
+		B1000000000000000000000A /* Oximiter.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Oximiter.xcconfig; sourceTree = "<group>"; };
+		B1000000000000000000000B /* build-core.sh */ = {isa = PBXFileReference; lastKnownFileType = text.script.sh; path = "build-core.sh"; sourceTree = "<group>"; };
+		B1000000000000000000000C /* Oximiter.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Oximiter.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		B1000000000000000000000D /* FindInPDF.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FindInPDF.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		C10000000000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				C10000000000000000000002 /* Oximiter */,
+				B1000000000000000000000A /* Oximiter.xcconfig */,
+				B1000000000000000000000B /* build-core.sh */,
+				C10000000000000000000003 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		C10000000000000000000002 /* Oximiter */ = {
+			isa = PBXGroup;
+			children = (
+				B10000000000000000000001 /* OximiterApp.swift */,
+				B10000000000000000000002 /* Book.swift */,
+				B10000000000000000000003 /* PDFCanvas.swift */,
+				B10000000000000000000004 /* ReadingStore.swift */,
+				B1000000000000000000000D /* FindInPDF.swift */,
+				B10000000000000000000009 /* Bridge.h */,
+				B10000000000000000000005 /* Assets.xcassets */,
+				B10000000000000000000008 /* Info.plist */,
+				B10000000000000000000006 /* PrivacyInfo.xcprivacy */,
+			);
+			path = Oximiter;
+			sourceTree = "<group>";
+		};
+		C10000000000000000000003 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				B1000000000000000000000C /* Oximiter.app */,
+				B10000000000000000000007 /* liboximiter.a */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		FF0000000000000000000001 /* Oximiter */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = E10000000000000000000002;
+			buildPhases = (
+				D10000000000000000000001 /* Build Blood core */,
+				D10000000000000000000002 /* Sources */,
+				D10000000000000000000003 /* Frameworks */,
+				D10000000000000000000004 /* Resources */,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = Oximiter;
+			productName = Oximiter;
+			productReference = B1000000000000000000000C /* Oximiter.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		FF0000000000000000000002 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastSwiftUpdateCheck = 2600;
+				LastUpgradeCheck = 2600;
+				TargetAttributes = { FF0000000000000000000001 = { CreatedOnToolsVersion = 26.0; ProvisioningStyle = Automatic; }; };
+			};
+			buildConfigurationList = E10000000000000000000001;
+			compatibilityVersion = "Xcode 15.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en, Base);
+			mainGroup = C10000000000000000000001;
+			productRefGroup = C10000000000000000000003 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (FF0000000000000000000001 /* Oximiter */);
+		};
+/* End PBXProject section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		D10000000000000000000001 /* Build Blood core */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			inputPaths = ("$(SRCROOT)/build-core.sh");
+			name = "Build Blood core";
+			outputPaths = ("$(DERIVED_FILE_DIR)/liboximiter.a");
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "/bin/sh \"$SRCROOT/build-core.sh\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		D10000000000000000000002 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000000000000000000001 /* OximiterApp.swift in Sources */,
+				A10000000000000000000002 /* Book.swift in Sources */,
+				A10000000000000000000003 /* PDFCanvas.swift in Sources */,
+				A10000000000000000000004 /* ReadingStore.swift in Sources */,
+				A10000000000000000000008 /* FindInPDF.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		D10000000000000000000003 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (A10000000000000000000007 /* liboximiter.a in Frameworks */);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXResourcesBuildPhase section */
+		D10000000000000000000004 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000000000000000000005 /* Assets.xcassets in Resources */,
+				A10000000000000000000006 /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		E20000000000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		E20000000000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		E20000000000000000000003 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = B1000000000000000000000A /* Oximiter.xcconfig */;
+			buildSettings = {};
+			name = Debug;
+		};
+		E20000000000000000000004 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = B1000000000000000000000A /* Oximiter.xcconfig */;
+			buildSettings = {};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		E10000000000000000000001 /* Project configuration list */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (E20000000000000000000001 /* Debug */, E20000000000000000000002 /* Release */);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		E10000000000000000000002 /* Target configuration list */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (E20000000000000000000003 /* Debug */, E20000000000000000000004 /* Release */);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = FF0000000000000000000002 /* Project object */;
+}

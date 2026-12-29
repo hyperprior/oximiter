@@ -1,0 +1,97 @@
+namespace oximiter
+
+// All page numbers at this boundary are one-based and inclusive.
+@derive(Copy, Eq)
+priv struct PageCut { first: u64, last: u64 }
+
+priv fn valid_cut(cut: PageCut, pages: u64) -> bool {
+    cut.first > 0 && cut.first <= cut.last && cut.last <= pages && !(cut.first == 1 && cut.last == pages)
+}
+
+priv fn parse_cut(text: str, pages: u64) -> Option<PageCut> {
+    let parts = text.split("-")
+    if parts.len() > 2 { return .None }
+    let first = std.num.parse_u64(parts[0].trim()) ?? 0
+    let last = if parts.len() == 1 { first } else { std.num.parse_u64(parts[1].trim()) ?? 0 }
+    let cut = PageCut { first, last }
+    if valid_cut(cut, pages) { .Some(cut) } else { .None }
+}
+
+priv fn cut_location(location: str, cut: PageCut) -> str {
+    let n = location_page(location)
+    if n < cut.first { return location.clone() }
+    if n <= cut.last { return "" }
+    let shifted = n - (cut.last - cut.first + 1)
+    if location.starts_with("page:") { return "page:$shifted" }
+    let offset = location.find(":") ?? location.len()
+    "$shifted${location[offset..]}"
+}
+
+priv fn remap_reading(root: str, original: str, edited: str, pages: u64, cut: PageCut, current: u64)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    if !valid_cut(cut, pages) || current == 0 || current > pages || !valid_id(original) ||
+        !valid_id(edited) || original == edited { fail Problem { message: "Invalid page edit" } }
+    let dest = "$root/v1/$edited"
+    // A repeated export can have identical bytes. Never revive marks the
+    // reader has subsequently removed from that edition or reset its position.
+    if std.sys.Fs.exists(dest)? && latest_position(std.sys.Fs.list(dest)?)?.revision > 0 { return }
+    let source = load_state("$root/v1/$original")?
+    for mark in source.bookmarks {
+        let location = cut_location(mark.location, cut)
+        if location.is_empty() { continue }
+        let old = location_page(mark.location)
+        let label = if mark.label == "Page $old" { "Page ${location_page(location)}" } else { mark.label.clone() }
+        let _ = save_bookmark(dest, Bookmark { location, label })?
+    }
+    for mark in move source.highlights {
+        let start = cut_location(mark.start, cut)
+        let end = cut_location(mark.end, cut)
+        if start.is_empty() || end.is_empty() { continue }
+        let record = save_highlight(dest, Highlight { start, end, quote: move mark.quote, rects: move mark.rects })?
+        if !mark.note.is_empty() { save_revision(dest, "note-$record", mark.note)? }
+    }
+    let count = cut.last - cut.first + 1
+    let resume = if current < cut.first { current } else if current > cut.last { current - count }
+        else { std.num.min(cut.first, pages - count) }
+    save_position(dest, "page:$resume")?
+}
+
+// Stage a complete document before publishing it. FailIfExists also protects
+// the original and previous edited copies if a sync arrives during the edit.
+priv fn publish_copy(staged: str, source: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stem = if std.text.eq_ignore_ascii_case(std.path.extension(source) ?? "", "pdf") {
+        source[..source.len() - 4].clone()
+    } else { source.clone() }
+    let number = 1u64
+    loop {
+        let target = if number == 1 { "$stem (edited).pdf" } else { "$stem (edited $number).pdf" }
+        let _ = std.sys.Fs.copy_file_with(staged, target, std.sys.CopyOptions { overwrite: .FailIfExists }) catch {
+            std.sys.IoError { kind: .Exists, .. } => { number += 1; continue },
+            error => fail error,
+        }
+        return move target
+    }
+}
+
+priv fn delete_pages(root: str, path: str, id: str, file: std.os.Fd, doc: u64, cut: PageCut, current: u64) -> str
+    needs { std.sys.Fs, std.sys.Clock, Pdf } fails { std.sys.IoError, Problem } {
+    let pages = Pdf.count(doc)
+    if !valid_cut(cut, pages) { fail Problem { message: "Leave at least one page" } }
+    let source = std.path.resolve(path)?
+    let folder = std.path.parent(source) ?? "/"
+    let staged = std.path.join(folder, ".oximiter-${std.sys.Clock.now()}.tmp")
+    let out = std.sys.Fs.open(staged, .ReadWriteCreateNew)?
+    defer { let _ = std.sys.Fs.remove(staged) ?? () }
+    defer std.sys.Fs.close_quiet(move out)
+    let result = Pdf.delete_pages(doc, file.borrow().raw_fd(), out.borrow().raw_fd(), cut.first.to_u32(), cut.last.to_u32())
+    if result == -1 { fail Problem { message: "Install qpdf to edit pages" } }
+    if result != 1 { fail Problem { message: "Could not edit this PDF" } }
+    let length = std.sys.Fs.stat_fd(out)?.len
+    let check = Pdf.open(out.borrow().raw_fd(), length)
+    if check == 0 { fail Problem { message: "Unreadable edited PDF" } }
+    defer Pdf.close(check)
+    if Pdf.count(check) != pages - (cut.last - cut.first + 1) { fail Problem { message: "Wrong page count in copy" } }
+    let edited = document_id(staged)?
+    remap_reading(root, id, edited, pages, cut, current)?
+    publish_copy(staged, source)?
+}

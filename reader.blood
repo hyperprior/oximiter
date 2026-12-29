@@ -1,0 +1,375 @@
+namespace oximiter
+
+@repr(C)
+@derive(Copy)
+priv struct RasterSpec {
+    page: u32,
+    width: u32,
+    height: u32,
+    scale: f32,
+    x: f32,
+    y: f32,
+}
+
+priv extern service Pdf {
+    fn open(fd: i32, length: u64) -> u64 = "ox_pdf_open";
+    fn close(doc: u64) = "ox_pdf_close";
+    fn count(doc: u64) -> u64 = "ox_pdf_count";
+    fn size(doc: u64, page: u32, @ptr mut bounds: [f32]) = "ox_pdf_size";
+    fn link(doc: u64, page: u32, x: f32, y: f32, @ptr mut point: [f32], mut url: [u8]) -> i64 = "ox_pdf_link";
+    fn web(url: [u8]) -> i32 = "ox_pdf_web";
+    fn delete_pages(doc: u64, source: i32, output: i32, first: u32, last: u32) -> i32 = "ox_pdf_delete";
+    fn render(doc: u64, spec: RasterSpec, mut rgba: [u8]) -> i32 = "ox_pdf_render";
+    fn index(fd: i32, length: u64, pages: u32, path: [u8]) -> u64 = "ox_pdf_index";
+    fn index_close(cache: u64) = "ox_pdf_index_close";
+    fn indexed(cache: u64, doc: u64, first: u32, query: [u8], @ptr mut hits: [u64], pages: u64) -> i32 = "ox_pdf_indexed";
+    fn find(doc: u64, page: u32, query: [u8], mut boxes: [f32]) -> u64 = "ox_pdf_find";
+    fn counts(doc: u64, first: u32, query: [u8], @ptr mut hits: [u64], pages: u64) = "ox_pdf_counts";
+    fn select(doc: u64, page: u32, x0: f32, y0: f32, x1: f32, y1: f32) -> u64 = "ox_pdf_select";
+    fn selection_data(selection: u64, mut text: [u8], mut boxes: [f32]) -> u64 = "ox_pdf_selection_data";
+    fn selection_free(selection: u64) = "ox_pdf_selection_free";
+    fn edit_note(text: [u8], quote: [u8], retry: i32) -> i64 = "ox_pdf_edit_note";
+    fn take_note(mut text: [u8]) = "ox_pdf_take_note";
+}
+
+priv extern service MacRaster {
+    fn application() -> i32 = "ox_pdf_application";
+    fn app_menu(host: u64) = "ox_pdf_app_menu";
+    fn browse() -> i32 = "ox_pdf_browse";
+    fn open_path(mut path: [u8]) -> u64 = "ox_pdf_open_path";
+    fn image(host: u64, doc: u64, spec: RasterSpec, old: u32) -> u32 = "ox_pdf_image";
+    fn prefetch(doc: u64, specs: [RasterSpec]) = "ox_pdf_prefetch";
+    fn flip(host: u64, previous: u32, next: u32) = "ox_pdf_flip";
+    fn release(host: u64, image: u32) = "ox_pdf_release_image";
+    fn present(host: u64, quads: [ui.engine.QuadInst], images: [ui.engine.ImageInst],
+        runs: [ui.engine.TextRun], bytes: [u8], clips: [ui.engine.ClipRect]) = "ox_pdf_present";
+}
+
+// Present a same-layout sheet before laying out toolbar labels and previews.
+// Annotated pages must wait for their ink to be drawn in the same frame.
+priv fn flip_sheet(s: Reader, window: ui.Window, old: Sheet) needs { MacRaster } {
+    if std.os.target() != .MacOs || s.sheets.len() != 1 { return }
+    let incoming = s.sheets[0]
+    if old.top != incoming.top || old.tile.size != incoming.tile.size { return }
+    for mark in s.state.highlights {
+        if location_page(mark.start) == s.page { return }
+    }
+    MacRaster.flip(window.host_handle(), old.tile.image.raw, incoming.tile.image.raw)
+}
+
+@derive(Copy)
+priv struct Tile {
+    page: u64 = 0,
+    image: ui.ImageId = ui.ImageId.none(),
+    size: ui.Size = ui.Size { w: 0.0, h: 0.0 },
+}
+
+priv fn page_size(doc: u64, page: u64) -> ui.Size needs { Pdf } fails { Problem } {
+    let bounds = [0.0f32, 0.0f32]
+    Pdf.size(doc, page.to_u32(), mut bounds)
+    for side in bounds {
+        if !side.is_finite() || side <= 0.0 { fail Problem { message: "invalid size for page $page" } }
+    }
+    ui.Size { w: bounds[0], h: bounds[1] }
+}
+
+priv fn release_image(mut window: ui.Window, image: ui.ImageId) needs { ui.WindowHost, MacRaster } {
+    if std.os.target() == .MacOs { MacRaster.release(window.host_handle(), image.raw) }
+    else { window.release_image(image) }
+}
+
+priv fn present<Msg>(mut window: ui.Window, mut scene: ui.Scene<Msg>, frame: ui.engine.FrameKind)
+    needs { ui.WindowHost, MacRaster } {
+    if std.os.target() == .MacOs {
+        let _ = window.flush_a11y()
+        if !window.core.pending_onscreen.pending { return }
+        let bytes = if window.core.fb.text.is_empty() { scene.slab.v.decl.bytes.view_of() } else { window.core.fb.text.view_of() }
+        MacRaster.present(window.host_handle(), window.core.fb.quads.view_of(), window.core.fb.images.view_of(),
+            window.core.fb.runs.view_of(), bytes, window.core.fb.clips.view_of())
+        window.core.clear_submit(0)
+    } else { let _ = window.present(mut scene, frame, false) }
+}
+
+priv fn raster_spec(page: u64, size: ui.Size, scale: f32, x: f32, y: f32, density: f32) -> RasterSpec {
+    let ratio = density.min(4096.0 / size.w.max(size.h))
+    let spec = RasterSpec {
+        page: page.to_u32(), width: (size.w * ratio).ceil().max(1.0).to_u32(),
+        height: (size.h * ratio).ceil().max(1.0).to_u32(),
+        scale: scale * ratio, x: x * ratio, y: y * ratio,
+    }
+    spec
+}
+
+// Render only the visible rectangle, even at maximum zoom. Reuse the pixel
+// buffer and the window's texture slots instead of allocating per page turn.
+priv fn paint(doc: u64, mut window: ui.Window, mut pixels: Vec<u8>, old: ui.ImageId,
+    page: u64, size: ui.Size, scale: f32, x: f32, y: f32, density: f32) -> Tile
+    needs { Pdf, ui.WindowHost, MacRaster } fails { Problem } {
+    let spec = raster_spec(page, size, scale, x, y, density)
+    if std.os.target() == .MacOs {
+        let id = MacRaster.image(window.host_handle(), doc, spec, old.raw)
+        if id == 0 { fail Problem { message: "could not render page $page" } }
+        return Tile { page, size, image: ui.ImageId { raw: id } }
+    }
+    let len = spec.width.to_u64() * spec.height.to_u64() * 4
+    // Growth never needs to copy the old page or double the allocation.
+    if len > pixels.len() { pixels = Vec.filled(len, 0) }
+    if Pdf.render(doc, spec, mut pixels.slice_mut(0, len)) == 0 {
+        fail Problem { message: "could not render page $page" }
+    }
+    let image = window.replace_image(old, pixels.slice(0, len), spec.width.to_u64(), spec.height.to_u64())
+    if image.is_none() { fail Problem { message: "could not upload page $page to the GPU" } }
+    Tile { page, size, image }
+}
+
+priv fn preview_layout(box: ui.Size) -> PageLayout {
+    let scale = (96.0 / box.w).min(114.0 / box.h)
+    PageLayout { full: ui.Size { w: box.w * scale, h: box.h * scale }, scale }
+}
+
+// Predict a single fit-page turn and the newly exposed thumbnail rows.
+// Speculative rendering never changes the visible page or reading history.
+priv fn predict_turn(s: Reader, doc: u64, backward: bool, mut plan: Vec<RasterSpec>) needs { Pdf } {
+    if s.mode != .Page || s.sheets.len() != 1 || s.search.open || s.help { return }
+    if (backward && s.page == 1) || (!backward && s.page == s.pages) { return }
+    let n = if backward { s.page - 1 } else { s.page + 1 }
+    let density = s.sheets[0].density
+    let box = page_size(doc, n) catch { Problem { .. } => { return } }
+    let layout = page_layout(s, box)
+    let size = ui.Size { w: layout.full.w.min(s.area.w), h: layout.full.h }
+    plan.push(raster_spec(n, size, layout.scale, 0.0, 0.0, density))
+    if s.rail && !s.marks && !s.thumbs.is_empty() {
+        let rows = rows_at(s, reveal_offset(s, n))
+        for i in rows.first..rows.end {
+            let page = i + 1
+            if s.thumbs[page % s.thumbs.len()].page == page { continue }
+            let bounds = page_size(doc, page) catch { Problem { .. } => { continue } }
+            let preview = preview_layout(bounds)
+            plan.push(raster_spec(page, preview.full, preview.scale, 0.0, 0.0, density))
+        }
+    }
+}
+
+priv fn update_thumbnails(doc: u64, mut window: ui.Window, mut pixels: Vec<u8>, mut s: Reader)
+    needs { Pdf, ui.WindowHost, MacRaster } fails { Problem } {
+    s.thumbs_dirty = false
+    let rows = thumbnail_rows(s)
+    // Keep a ring of textures for the viewport, including partial rows.
+    let capacity = std.num.min(s.pages, (rail_height(s) / THUMB_ROW).ceil().to_u64() + 1)
+    if s.thumbs.len() < capacity {
+        s.thumbs.reserve(capacity - s.thumbs.len())
+        while s.thumbs.len() < capacity { s.thumbs.push(Tile {}) }
+    }
+    let density = (window.pixel_size().w.to_f32() / s.viewport.w.max(1.0)).clamp(1.0, 3.0)
+    for i in rows.first..rows.end {
+        let n = i + 1
+        let slot = n % s.thumbs.len()
+        if s.thumbs[slot].page == n { continue }
+        let preview = preview_layout(page_size(doc, n)?)
+        s.thumbs[slot] = paint(doc, mut window, mut pixels, s.thumbs[slot].image, n, preview.full, preview.scale, 0.0, 0.0, density)?
+    }
+}
+
+// These paths stay on this computer, independent of the synced database.
+priv struct LocalFiles { history: str, cache: str, shared: bool }
+
+priv fn desktop(root: str, home: str, initial: Option<str>, shared: bool)
+    needs { std.sys.Fs, std.sys.Clock, Pdf, ui.WindowHost, MacRaster } fails { std.sys.IoError, Problem } {
+    let local = LocalFiles {
+        shared,
+        history: std.path.join(home, ".config/oximiter/recent.json"),
+        cache: if std.os.target() == .MacOs { "$home/Library/Caches/oximiter" } else { "$home/.cache/oximiter" },
+    }
+    // A new scene won't receive a resize until the user resizes again.
+    let viewport = ui.Size { w: 1080.0, h: 800.0 }
+    let window = ui.Window.open(viewport.w, viewport.h, "Oximiter", .Dark, .Standard { min_w_pt: 560.0, min_h_pt: 360.0 })
+    if !window.is_open() { fail Problem { message: "could not open the native window" } }
+    defer window.close()
+    if std.os.target() == .MacOs { MacRaster.app_menu(window.host_handle()) }
+    let pending = initial.clone()
+    let startup = initial.is_some()
+    let error = ""
+    let filter = ShelfFilter.Reading
+    loop {
+        let requested = std.mem.replace(mut pending, .None)
+        let choice = if requested.is_some() { move requested } else {
+            library(root, local, home, mut window, mut viewport, mut filter, move error)
+        }
+        let .Some(path) = move choice else { return }
+        error = ""
+        let exit = open_reader(root, local, path, mut window, mut viewport) catch {
+            std.sys.IoError { kind, .. } => {
+                if startup { fail std.sys.IoError { kind, path: path.clone() } }
+                error = "${kind.message()}: $path"; continue
+            },
+            Problem { message } => {
+                if startup { fail Problem { message: move message } }
+                error = move message; continue
+            },
+        }
+        startup = false
+        match move exit {
+            .Quit => return,
+            .Library => {},
+            .Edited(next) => pending = .Some(move next),
+        }
+    }
+}
+
+priv fn release_images(s: Reader, mut window: ui.Window) needs { ui.WindowHost, MacRaster } {
+    if s.preview is .Some(card) { release_image(mut window, card.tile.image) }
+    if s.previous_sheet is .Some(old) { release_image(mut window, old.tile.image) }
+    for sheet in s.sheets { release_image(mut window, sheet.tile.image) }
+    for tile in s.thumbs {
+        if !tile.image.is_none() { release_image(mut window, tile.image) }
+    }
+}
+
+priv enum ReaderExit { Quit, Library, Edited(str) }
+
+priv fn open_reader(root: str, local: LocalFiles, path: str, mut window: ui.Window, mut viewport: ui.Size) -> ReaderExit
+    needs { std.sys.Fs, std.sys.Clock, Pdf, ui.WindowHost, MacRaster } fails { std.sys.IoError, Problem } {
+    let file = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move file)
+    let stat = std.sys.Fs.stat_fd(file)?
+    if stat.kind != .File || stat.len == 0 { fail Problem { message: "expected a non-empty PDF: $path" } }
+    let id = hash_document(file)?
+    let dir = std.path.join(root, "v1/$id")
+    let doc = Pdf.open(file.borrow().raw_fd(), stat.len)
+    if doc == 0 { fail Problem { message: "cannot open PDF (invalid or password protected): $path" } }
+    defer Pdf.close(doc)
+    let pages = Pdf.count(doc)
+    if pages == 0 { fail Problem { message: "no pages in PDF: $path" } }
+    let state = load_state(dir)?
+    let initial = std.num.clamp(location_page(state.position ?? ""), 1, pages)
+    let s = Reader { page: initial, pages, state }
+    defer Pdf.index_close(s.cache)
+    let title = std.path.file_name(path) ?? "Document"
+    let _ = window.set_title("$title — Oximiter")
+    defer release_images(s, mut window)
+    let scene = ui.Scene.new<Action>(viewport.w, viewport.h)
+    defer { viewport = scene.vp() }
+    let events = Vec.filled(128, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let pixels: Vec<u8> = []
+    let saved = initial
+    let changed_at: u64 = 0
+    let last_check: u64 = 0
+    let stamp: i64 = 0
+    let initial_stat: Option<std.sys.Stat> = try std.sys.Fs.stat(dir)
+    if initial_stat is .Some(info) { stamp = info.modified.ns }
+    let plan: Vec<RasterSpec> = []
+    let activity = Activity {}
+    loop {
+        if s.search.open && update_search(mut s, doc) { scene.invalidate() }
+        if !s.jobs.is_empty() {
+            process_jobs(mut s, doc, dir, window)
+            scene.invalidate()
+        }
+        let previous = s.rendered
+        let resized = s.viewport != scene.vp()
+        let turning = s.align_page
+        if s.dirty || resized {
+            activity.preview_at = 0
+            dismiss_preview(mut s, mut window, mut scene)
+            let outgoing: Option<Sheet> = if std.os.target() == .MacOs && turning && previous != s.page &&
+                !resized && !s.search.open && !s.help && s.sheets.len() == 1 { .Some(s.sheets[0]) } else { .None }
+            let area = s.area
+            update_images(doc, mut window, mut pixels, mut s, scene.vp())?
+            if outgoing is .Some(old) {
+                if area == s.area { flip_sheet(s, window, old) }
+            }
+            if previous == 0 {
+                remember(local.history, path, id, pages, if local.shared { root } else { "" }) catch {
+                    std.sys.IoError { .. } | Problem { .. } => s.status = "Could not update recent books",
+                }
+            }
+            if previous != s.page { changed_at = std.sys.Clock.now() }
+            scene.invalidate()
+        }
+        if s.thumbs_dirty && s.rail && !s.marks {
+            update_thumbnails(doc, mut window, mut pixels, mut s)?
+            scene.invalidate()
+        }
+        if activity.preview_at != 0 && std.sys.Clock.now() >= activity.preview_at {
+            activity.preview_at = 0
+            s.preview = render_preview(s, doc, scene, mut window, mut pixels, activity.x, activity.y)
+            if s.preview.is_some() { scene.invalidate() }
+        }
+        let frame = scene.step_host_with(s, mut window, draw)
+        present(mut window, mut scene, frame)
+        if s.exporting && s.cut is .Some(cut) {
+            s.exporting = false
+            s.cut = .None
+            s.deleting = false
+            if saved != s.page {
+                save_position(dir, "page:${s.page}")?
+                saved = s.page
+            }
+            let edited = delete_pages(root, path, id, file, doc, cut, s.page) catch {
+                std.sys.IoError { kind, .. } => { s.status = "Save failed: ${kind.message()}"; scene.invalidate(); continue },
+                Problem { message } => { s.status = move message; scene.invalidate(); continue },
+            }
+            return .Edited(move edited)
+        }
+        if std.os.target() == .MacOs && (previous != s.page || resized || turning) {
+            plan.clear()
+            if turning || resized { predict_turn(s, doc, previous > s.page, mut plan) }
+            MacRaster.prefetch(doc, plan.view_of())
+        }
+        if previous == 0 {
+            s.cache = start_index(local.cache, id, file.borrow().raw_fd(), stat.len, pages)
+        }
+        if page_due(mut activity, if s.help { 0 } else { s.rendered }, std.sys.Clock.now()) {
+            record_read(root, id, s.rendered) catch {
+                std.sys.IoError { .. } | Problem { .. } => { s.status = "Could not save reading stats"; scene.invalidate() },
+            }
+        }
+        if saved != s.page && std.sys.Clock.now() - changed_at >= 250000000 {
+            save_position(dir, "page:${s.page}")?
+            saved = s.page
+        }
+        let wait_ms: u64 = if scanning(s.search, pages) {
+            if s.search.ready_at > std.sys.Clock.now() { 5 } else { 0 }
+        } else if saved != s.page { 50 } else { 1000 }
+        // Sync providers deliver immutable records via directory changes. Do
+        // not move the viewport while the reader has unsaved input or edits.
+        if saved == s.page && s.page == s.rendered && s.jobs.is_empty() && !s.dirty &&
+            !s.search.open && !s.naming && !s.deleting && s.web.is_empty() && s.drag.is_none() && std.sys.Clock.now() - last_check >= 1000000000 {
+            last_check = std.sys.Clock.now()
+            let meta: Option<std.sys.Stat> = try std.sys.Fs.stat(dir)
+            if meta is .Some(info) && info.modified.ns != stamp {
+                let refreshed: Option<ReadingState> = try load_state(dir)
+                if move refreshed is .Some(next) {
+                    stamp = info.modified.ns
+                    let remote = location_page(next.position ?? "")
+                    s.state = move next
+                    if remote != 0 && remote <= pages && remote != saved {
+                        go(mut s, remote)
+                        saved = remote
+                    }
+                    scene.invalidate()
+                    continue
+                }
+            }
+        }
+        let now = std.sys.Clock.now()
+        let count = window.poll_window(activity_wait(activity, now, wait_ms), mut events.slice_mut(0, 128), mut scene, ui.OutlineText {})
+        let received = std.sys.Clock.now()
+        let running = for i in 0..count {
+            if observe_event(mut activity, s, events[i], received) { dismiss_preview(mut s, mut window, mut scene) }
+            if !ui.engine.route_event_step_with(mut window, events[i], mut scene, mut s, draw, handle) {
+                break false
+            }
+        } else { true }
+        if !running || scene.quit { break }
+        if std.os.target() == .MacOs {
+            let empty: Vec<u8> = []
+            if MacRaster.open_path(mut empty) != 0 { s.library = true }
+        }
+        if s.library { break }
+    }
+    if !s.jobs.is_empty() { process_jobs(mut s, doc, dir, window) }
+    if saved != s.rendered { save_position(dir, "page:${s.rendered}")? }
+    if s.library { .Library } else { .Quit }
+}
+

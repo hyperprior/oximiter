@@ -1,0 +1,184 @@
+namespace oximiter
+
+priv fn shortcuts(mut v: ui.View<Action>) {
+    let plain = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    v.key(.Right, plain, .Next)
+    v.key(.Left, plain, .Previous)
+    v.key(.PageDown, plain, .Next)
+    v.key(.PageUp, plain, .Previous)
+    v.key(.Space, plain, .Next)
+    v.key(.Space, shift, .Previous)
+    v.key(.Down, plain, .Scroll(80.0))
+    v.key(.Up, plain, .Scroll(-80.0))
+    v.key(.Home, plain, .Start)
+    v.key(.End, plain, .End)
+    v.key(.Enter, plain, .Confirm)
+    v.key(.Backspace, plain, .DeleteDigit)
+    v.key(.Char { ch: '[' }, ui.Mods { cmd: true }, .Back)
+    v.key(.Char { ch: 'd' }, plain, .DeletePages)
+    v.key(.Escape, plain, .Escape)
+    v.key(.Char { ch: 'g' }, plain, .Jump)
+    v.key(.Char { ch: 'G' }, shift, .End)
+    v.key(.Char { ch: 'p' }, plain, .Jump)
+    for i in 0..10u64 { v.key(.Char { ch: '0' + i.to_u32() }, plain, .Digit(i)) }
+    v.key(.Char { ch: 'j' }, plain, .Scroll(80.0))
+    v.key(.Char { ch: 'k' }, plain, .Scroll(-80.0))
+    v.key(.Char { ch: 'h' }, plain, .Pan(-80.0, 0.0))
+    v.key(.Char { ch: 'l' }, plain, .Pan(80.0, 0.0))
+    v.key(.Char { ch: '+' }, shift, .Zoom(1.2))
+    v.key(.Char { ch: '+' }, plain, .Zoom(1.2))
+    v.key(.Char { ch: '=' }, plain, .Zoom(1.2))
+    v.key(.Char { ch: '-' }, plain, .Zoom(1.0 / 1.2))
+    v.key(.Char { ch: 'f' }, plain, .FitWidth)
+    v.key(.Char { ch: 't' }, plain, .Rail)
+    v.key(.Char { ch: 'b' }, plain, .NewBookmark)
+    v.key(.Char { ch: 'o' }, plain, .Library)
+    v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .Library)
+    v.key(.Char { ch: 'm' }, plain, .Marks)
+    v.key(.Char { ch: 'H' }, shift, .HighlightText)
+    v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .CopyText)
+    v.key(.Char { ch: '?' }, shift, .Help)
+    v.key(.Char { ch: 'q' }, plain, .Quit)
+    v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .Quit)
+}
+
+priv fn toolbar(s: Reader, mut v: ui.View<Action>, panel: ui.StyleId) {
+    let button = ui.Style {
+        pad: ui.Insets.xy(9.0, 6.0), radius: 6.0,
+        bg: .Some(ui.Color.srgb(44, 47, 51, 1.0)),
+        font: ui.Font { tabular_digits: true },
+        color: .Some(ui.Color.srgb(232, 234, 235, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(63, 67, 71, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(87, 88, 89, 1.0)),
+    }
+    let normal = v.style(button)
+    let active = v.style(ui.Style { bg: .Some(ui.Color.srgb(65, 54, 41, 1.0)), color: .Some(ui.Color.srgb(249, 198, 125, 1.0)), ..button })
+    // Blood extends the content under the macOS window controls.
+    let pad = ui.Insets { left: if std.os.target() == .MacOs { 80.0 } else { 12.0 }, right: 12.0 }
+    v.row("bar", ui.Box { h: .Fixed { pt: TOOLBAR }, align: .Center, pad, gap: 4.0, style: panel }) { mut v =>
+        v.button_styled("rail", "Pages", if s.rail && !s.marks { active } else { normal }, .Rail)
+        v.space()
+        v.button_styled("previous", "‹", normal, .Previous)
+        let label = if s.jumping { if s.target == 0 { "Page…" } else { "${s.target}  ↵" } } else { "${s.page}  /  ${s.pages}" }
+        v.button_styled("page", label, if s.jumping { active } else { normal }, .Jump)
+        v.button_styled("next", "›", normal, .Next)
+        v.space()
+        v.button_styled("less", "−", normal, .Zoom(1.0 / 1.2))
+        v.button_styled("scale", "${(s.scale * 100.0).round().to_u32()}%", normal, .FitPage)
+        v.button_styled("more", "+", normal, .Zoom(1.2))
+        v.button_styled("fit", "Width", if s.mode == .Width { active } else { normal }, .FitWidth)
+        v.button_styled("help", "?", if s.help { active } else { normal }, .Help)
+    }
+}
+
+priv fn thumbnails(s: Reader, mut v: ui.View<Action>, panel: ui.StyleId) {
+    let border = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(52, 48, 43, 1.0)), border_w: 1.5, radius: 6.0,
+        border: .Some(ui.Color.srgb(237, 188, 119, 1.0)),
+    })
+    let normal = v.style(ui.Style { radius: 6.0, hover_bg: .Some(ui.Color.srgb(48, 51, 54, 1.0)) })
+    let rows = thumbnail_rows(s)
+    v.row("pages", ui.Box { w: .Fixed { pt: RAIL }, h: .Fill, style: panel }) { mut v =>
+        v.list("thumbnails", ui.Box { h: .Fill }, rows) { mut v =>
+            for i in rows.first..rows.end {
+                let n = i + 1
+                let style = if n == s.page { border } else { normal }
+                v.col_ix(i, ui.Box { h: .Fixed { pt: THUMB_ROW }, pad: ui.Insets { left: 9.0, top: 3.0, bottom: 3.0 } }) { mut v =>
+                    v.col("tile", ui.Box { h: .Fill, gap: 6.0, align: .Center, justify: .Center, style }) { mut v =>
+                        v.on_click(.Go(n))
+                        if !s.thumbs.is_empty() {
+                            let thumb = s.thumbs[n % s.thumbs.len()]
+                            if thumb.page == n { v.image("preview", thumb.size, thumb.image) }
+                        }
+                        v.label("$n")
+                    }
+                }
+            }
+        }
+        if rail_limit(s) > 0.0 {
+            v.col("track", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fill }) { mut v =>
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: scroll_handle(s), fill: ui.Color.srgb(151, 157, 163, 0.75), radius: 2.5,
+                })
+            }
+            v.on_input { move e =>
+                match e.kind {
+                    .Down { button: .Left, .. } => .Send(.GrabPages(e.y)),
+                    .Move if s.thumb_grab.is_some() => .Send(.DragPages(e.y)),
+                    .Up { button: .Left } | .Cancel => .Send(.ReleasePages),
+                    _ => .Pass,
+                }
+            }
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Wheel { dy, .. } => .Send(.ScrollPages(dy)),
+            _ => .Pass,
+        }
+    }
+}
+
+priv fn draw(s: Reader, mut v: ui.View<Action>) {
+    if s.deleting || !s.web.is_empty() {
+        v.key(.Escape, ui.Mods {}, .Escape)
+        if s.deleting && s.cut.is_none() { v.key(.Enter, ui.Mods {}, .ReviewCut) }
+    } else if s.naming {
+        v.key(.Escape, ui.Mods {}, .Escape)
+        v.key(.Enter, ui.Mods {}, .SaveBookmark)
+    } else if s.search.open {
+        v.key(.Escape, ui.Mods {}, .Escape)
+        v.key(.Enter, ui.Mods {}, .Match(false))
+        v.key(.Enter, ui.Mods { shift: true }, .Match(true))
+        v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .Quit)
+    } else { shortcuts(mut v) }
+    // Blood maps Linux Control to the same primary modifier as macOS Command.
+    // Some hosts report the unshifted key under Command even with Shift held.
+    if !s.naming && !s.deleting && s.web.is_empty() {
+        let primary = ui.Mods { cmd: true }
+        let shifted = ui.Mods { cmd: true, shift: true }
+        v.key(.Char { ch: 'f' }, primary, .Find)
+        v.key(.Char { ch: '=' }, shifted, .Zoom(1.2))
+        v.key(.Char { ch: '+' }, shifted, .Zoom(1.2))
+        v.key(.Char { ch: '+' }, primary, .Zoom(1.2))
+        v.key(.Char { ch: '=' }, primary, .Zoom(1.2))
+        v.key(.Char { ch: '-' }, primary, .Zoom(1.0 / 1.2))
+    }
+    let background = v.style(ui.Style { bg: .Some(ui.Color.srgb(24, 26, 28, 1.0)) })
+    let panel = v.style(ui.Style { bg: .Some(ui.Color.srgb(34, 37, 40, 1.0)) })
+    // The page raster and the list's clipping region both depend on the
+    // viewport. Rebuild them together instead of live-stretching an old frame.
+    let body_height = (v.height() - TOOLBAR - ACTION_BAR).max(1.0)
+    v.col("root", ui.Box { h: .Fill, style: background }) { mut v =>
+        toolbar(s, mut v, panel)
+        v.row("body", ui.Box { h: .Fixed { pt: body_height } }) { mut v =>
+            if s.marks { mark_list(s, mut v, panel) }
+            else if s.rail && !s.help { thumbnails(s, mut v, panel) }
+            v.col("paper", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { mut v =>
+                if s.help {
+                    v.label("Keyboard shortcuts")
+                    v.label("Backspace   Back from link     d   Delete pages in a copy")
+                    v.label("←  →     Previous / next page     ·     Space / Shift Space")
+                    v.label("J  K     Scroll down / up     ·     H  L     Pan left / right")
+                    v.label("gg  /  G     First / last     ·     P, number, Enter     Go to page")
+                    v.label("Cmd / Ctrl + or −     Zoom     ·     0     Fit page     ·     F     Fit width")
+                    v.label("Cmd / Ctrl F     Find     ·     Enter / Shift Enter     Next / previous match")
+                    v.label("Drag to select  ·  Shift H  Highlight  ·  Cmd / Ctrl C  Copy")
+                    v.label("B     New bookmark     ·     M     Bookmarks and highlights")
+                    v.label("O     Recent books     ·     T     Pages     ·     Q     Quit")
+                    v.button("close", "Close  (Esc)", .Escape)
+                } else if !s.sheets.is_empty() {
+                    document_view(s, mut v)
+                }
+            }
+            v.on_input { move e =>
+                match e.kind {
+                    .Wheel { dx, dy, .. } => .Send(.Pan(dx, dy)),
+                    _ => .Pass,
+                }
+            }
+        }
+        annotation_bar(s, mut v, panel)
+    }
+}

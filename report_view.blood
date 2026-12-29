@@ -1,0 +1,69 @@
+namespace oximiter
+
+priv fn stat_value(mut v: ui.View<LibraryAction>, key: str, label: str, count: u64,
+    number: ui.StyleId, muted: ui.StyleId) {
+    v.col(key, ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+        v.label_styled("$count", number)
+        v.label_styled(label, muted)
+    }
+}
+
+priv fn draw_report(report: ReadingReport, mut v: ui.View<LibraryAction>, heading: ui.StyleId,
+    title: ui.StyleId, muted: ui.StyleId, button: ui.StyleId) {
+    let accent = ui.Color.srgb(249, 198, 125, 1.0)
+    let value = v.style(ui.Style { color: .Some(accent), font: ui.Font { tabular_digits: true, size_pt: 22.0, face: ui.FACE_SEMIBOLD } })
+    let tile = v.style(ui.Style { radius: 9.0, bg: .Some(ui.Color.srgb(35, 38, 41, 1.0)) })
+    let panel = ui.Box { style: tile, pad: ui.Insets.xy(16.0, 14.0), gap: 12.0 }
+    let bar = v.style(ui.Style { radius: 3.0, bg: .Some(accent) })
+    let base = v.style(ui.Style { radius: 1.0, bg: .Some(ui.Color.srgb(85, 90, 96, 1.0)) })
+    let peak = 1u64
+    for day in report.daily { peak = std.num.max(peak, day.pages) }
+    v.scroll("stats", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+        v.label_styled("Reading stats", heading)
+        v.col("pages", panel) { mut v =>
+            v.label_styled("Pages read", title)
+            v.row("counts", ui.Box {}) { mut v =>
+                stat_value(mut v, "today", "Today", report.today, value, muted)
+                stat_value(mut v, "week", "This week", report.week, value, muted)
+                stat_value(mut v, "month", "This month", report.month, value, muted)
+                stat_value(mut v, "total", "All time", report.total, value, muted)
+            }
+        }
+        v.col("history", panel) { mut v =>
+            v.label_styled("Last seven days", title)
+            v.row("daily", ui.Box { h: .Fixed { pt: 106.0 }, align: .End }) { mut v =>
+                for i in 0..report.daily.len() {
+                    let day = report.daily[i]
+                    let date = std.time.parse_date(day.date) catch { std.Malformed { .. } => { continue } }
+                    let height = (56.0 * day.pages.to_f32() / peak.to_f32()).max(2.0)
+                    v.col_ix(i, ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        v.label("${day.pages}")
+                        v.rect("bar", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: height }, style: if day.pages == 0 { base } else { bar } })
+                        v.label_styled(std.time.weekday_short(std.time.weekday(date)), muted)
+                    }
+                }
+            }
+        }
+        v.col("books", panel) { mut v =>
+            v.row("booksTitle", ui.Box { align: .Center }) { mut v =>
+                v.label_styled("Books finished", title)
+                v.space()
+                v.button_styled("seeDone", "Show done books", button, .Filter(.Done))
+            }
+            v.row("counts", ui.Box {}) { mut v =>
+                stat_value(mut v, "month", "This month", report.finished_month, value, muted)
+                stat_value(mut v, "year", "This year", report.finished_year, value, muted)
+                stat_value(mut v, "all", "All time", report.finished, value, muted)
+            }
+        }
+        v.col("activity", panel) { mut v =>
+            v.label_styled("Reading days", title)
+            v.row("counts", ui.Box {}) { mut v =>
+                stat_value(mut v, "streak", "Current streak", report.streak, value, muted)
+                stat_value(mut v, "longest", "Longest streak", report.longest, value, muted)
+                stat_value(mut v, "days", "Days read", report.days, value, muted)
+            }
+        }
+        v.label_styled("Each page counts once per day after 3 seconds in view. Weeks start on Monday.", muted)
+    }
+}

@@ -1,0 +1,137 @@
+namespace oximiter
+
+priv fn start_index(dir: str, id: str, fd: i32, length: u64, pages: u64) -> u64 needs { std.sys.Fs, Pdf } {
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => { return 0 } }
+    let path = "$dir/$id-v1.sqlite3"
+    let bytes = std.bytes.Bytes.with_capacity(path.len() + 1)
+    bytes.push_str(path)
+    bytes.push_byte(0)
+    Pdf.index(fd, length, pages.to_u32(), bytes.view_of())
+}
+
+// Index counts, not every hit's geometry. Scan from the current page to
+// the end, then the beginning; ordinals use document order.
+@derive(Copy)
+priv struct MatchPage { page: u64, count: u64, before: u64 }
+
+priv struct Search {
+    open: bool = false,
+    query: str = "",
+    term: std.bytes.Bytes = std.bytes.Bytes.new(),
+    start: u64 = 1,
+    scanned: u64 = 0,
+    ready_at: u64 = 0,
+    matches: Vec<MatchPage> = [],
+    total: u64 = 0,
+    earlier: u64 = 0,
+    group: u64 = 0,
+    index: u64 = 0,
+    boxes: Vec<f32> = [],
+    loaded: u64 = 0,
+    reveal: bool = false,
+    pending: i64 = 0,
+}
+
+priv fn edit_query(mut s: Reader, move text: str) {
+    let term = text.trim()
+    let bytes = std.bytes.Bytes.with_capacity(term.len() + 1)
+    if !term.is_empty() {
+        bytes.push_str(term)
+        bytes.push_byte(0)
+    }
+    s.search = Search { open: true, query: move text, term: move bytes, start: s.page }
+}
+
+priv fn scanning(f: Search, pages: u64) -> bool {
+    f.term.view_of().len > 0 && f.scanned < pages
+}
+
+priv fn step_match(mut f: Search, pages: u64, backward: bool) {
+    // Don't wrap to the wrong page when Enter outruns the scan.
+    if f.matches.is_empty() { return }
+    if backward && f.index > 0 { f.index -= 1 }
+    else if !backward && f.index + 1 < f.matches[f.group].count { f.index += 1 }
+    else if backward && f.group == 0 && scanning(f, pages) { f.pending -= 1; return }
+    else if !backward && f.group + 1 == f.matches.len() && scanning(f, pages) { f.pending += 1; return }
+    else if backward {
+        f.group = if f.group == 0 { f.matches.len() - 1 } else { f.group - 1 }
+        f.index = f.matches[f.group].count - 1
+    } else {
+        f.group = (f.group + 1) % f.matches.len()
+        f.index = 0
+    }
+    f.reveal = true
+}
+
+priv fn find_rect(f: Search, index: u64) -> MarkRect {
+    let i = index * 4
+    MarkRect { x: f.boxes[i], y: f.boxes[i + 1], w: f.boxes[i + 2], h: f.boxes[i + 3] }
+}
+
+priv fn search_status(f: Search, pages: u64) -> str {
+    if f.term.view_of().len == 0 { return "" }
+    if scanning(f, pages) { return "Searching…" }
+    if f.total == 0 { return "No matches" }
+    let group = f.matches[f.group]
+    let ordinal = (f.earlier + group.before + f.index) % f.total + 1
+    "$ordinal / ${f.total}"
+}
+
+priv fn scan_pages(mut f: Search, doc: u64, cache: u64, pages: u64) -> bool needs { Pdf, std.sys.Clock } {
+    if !scanning(f, pages) { return false }
+    let now = std.sys.Clock.now()
+    if f.ready_at == 0 { f.ready_at = now + 110000000 }
+    if now < f.ready_at { return false }
+    let counts = [0u64, 0, 0, 0, 0, 0, 0, 0]
+    let empty: Vec<f32> = []
+    let first_hit = f.total == 0
+    while f.scanned < pages {
+        let page = (f.start - 1 + f.scanned) % pages + 1
+        let batch = std.num.min(8, std.num.min(pages - page + 1, pages - f.scanned))
+        let indexed = Pdf.indexed(cache, doc, page.to_u32(), f.term.view_of(), mut counts, batch)
+        if indexed == 0 {
+            f.ready_at = std.sys.Clock.now() + 4000000
+            break
+        }
+        if indexed > 0 { batch = indexed.to_u64() }
+        else if std.os.target() == .MacOs {
+            Pdf.counts(doc, page.to_u32(), f.term.view_of(), mut counts, batch)
+        } else {
+            batch = 1
+            counts[0] = Pdf.find(doc, page.to_u32(), f.term.view_of(), mut empty)
+        }
+        for i in 0..batch {
+            let count = counts[i]
+            if count == 0 { continue }
+            f.matches.push(MatchPage { page: page + i, count, before: f.total })
+            f.total += count
+            if page + i < f.start { f.earlier += count }
+        }
+        f.scanned += batch
+        if first_hit && f.total > 0 { f.reveal = true; break }
+        if std.sys.Clock.now() - now >= 5000000 { break }
+    }
+    if f.scanned == pages {
+        while f.pending != 0 {
+            let backward = f.pending < 0
+            f.pending += if backward { 1 } else { -1 }
+            step_match(mut f, pages, backward)
+        }
+    }
+    f.scanned == pages
+}
+
+priv fn update_search(mut s: Reader, doc: u64) -> bool needs { Pdf, std.sys.Clock } {
+    let finished = scan_pages(mut s.search, doc, s.cache, s.pages)
+    if !s.search.reveal { return finished }
+    s.search.reveal = false
+    let hit = s.search.matches[s.search.group]
+    if s.search.loaded != hit.page {
+        s.search.boxes = Vec.filled(hit.count * 4, 0.0)
+        let _ = Pdf.find(doc, hit.page.to_u32(), s.search.term.view_of(), mut s.search.boxes)
+        s.search.loaded = hit.page
+    }
+    go(mut s, hit.page)
+    s.focus_rect = .Some(find_rect(s.search, s.search.index))
+    true
+}

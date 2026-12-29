@@ -1,0 +1,63 @@
+namespace oximiter
+
+// File grants and absolute paths stay on the phone. Hash once per open,
+// then use that identity for every edit, even if the PDF moves meanwhile.
+priv fn mobile_request(root: str, move args: Vec<str>) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    if !root.starts_with("/") || args.is_empty() { fail Problem { message: "invalid request" } }
+    if args[0] == "identify" && args.len() == 2 { return document_id(args[1])? }
+    if args[0] == "stats" && args.len() == 1 { return std.json.encode(reading_stats(root)?) }
+    if args[0] == "report" && args.len() == 1 { return std.json.encode(reading_report(root)?) }
+    if args[0] == "set-done" && args.len() == 3 {
+        if args[2] != "true" && args[2] != "false" { fail Problem { message: "invalid completion state" } }
+        set_done(root, args[1], args[2] == "true")?
+        return ""
+    }
+    if args[0] == "read-page" && args.len() == 3 {
+        record_read(root, args[1], positive_number(args[2]))?
+        return ""
+    }
+    if args[0] == "shelf" && args.len() == 3 {
+        return std.json.encode(shelf(root, args[1], args[2] == "shared")?)
+    }
+    if args[0] == "connect" && args.len() == 3 {
+        merge_records(args[1], root)?
+        publish_books(root, args[2], read_recent(args[2])?)?
+        return ""
+    }
+    if args[0] == "remember" && args.len() == 6 {
+        let pages = std.num.parse_u64(args[5]) ?? 0
+        if !valid_id(args[4]) || pages == 0 { fail Problem { message: "invalid book" } }
+        remember(args[1], args[3], args[4], pages, if args[2] == "shared" { root } else { "" })?
+        return ""
+    }
+    if args[0] == "remap" && args.len() == 7 {
+        let cut = PageCut { first: std.num.parse_u64(args[4]) ?? 0, last: std.num.parse_u64(args[5]) ?? 0 }
+        remap_reading(root, args[1], args[2], std.num.parse_u64(args[3]) ?? 0, cut, std.num.parse_u64(args[6]) ?? 0)?
+        return ""
+    }
+    if args[0] == "document" {
+        let _ = args.remove(0) ?? ""
+        return request(root, args, true)?
+    }
+    request(root, args)?
+}
+
+// The host supplies a directory it has permission to access, not a desktop
+// HOME. Pass a UTF-8 JSON argv array; show returns the required byte count
+// without writing if out is too small. Mutations return 0, never need a retry.
+@export("oximiter_request")
+pub fn native_request(database: [u8], argv: [u8], mut out: [u8]) -> i64 {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let root = std.text.from_utf8_slice(database) catch { std.Malformed { .. } => return -1 }
+        let args = std.json.decode_bytes<Vec<str>>(argv) catch { std.json.Bad { .. } => return -1 }
+        let result = mobile_request(root, move args) catch {
+            Problem { .. } => return -1,
+            std.sys.IoError { .. } => return -2,
+        }
+        if result.len() <= out.len() {
+            for i in 0..result.len() { out[i] = result.byte(i) }
+        }
+        result.len().to_i64()
+    }
+}

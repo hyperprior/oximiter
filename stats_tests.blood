@@ -1,0 +1,191 @@
+namespace oximiter
+
+test "offline page reads converge without positions or access to the PDF" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let id = std.enc.hex_32(std.hash.blake3("book"))
+        let other = std.enc.hex_32(std.hash.blake3("second book"))
+        assert mobile_request("/phone", ["read-page", id.clone(), "8"])? == ""
+        record_read("/phone", id, 8)?
+        record_read("/phone", other, 8)?
+        record_read("/mac", id, 8)?
+        record_read("/mac", id, 75)?
+        assert reading_stats("/phone")?.today == 2
+        merge_records("/phone", "/mac")?
+        merge_records("/mac", "/phone")?
+        merge_records("/phone", "/mac")?
+        let stats = std.json.decode<ReadingStats>(mobile_request("/phone", ["stats"])?)?
+        assert stats.today == 3 && stats.week == 3
+        assert reading_stats("/mac")? == stats
+        save_position("/mac/v1/$id", "page:97")?
+        assert reading_stats("/mac")? == stats
+    }
+}
+
+// At the Unix epoch this reader is still in December, one hour before midnight.
+priv layer WestClock: std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 { -3600 }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+test "page reads reset at local midnight and weeks start on Monday across the year boundary" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, WestClock } {
+        let id = std.enc.hex_32(std.hash.blake3("book"))
+        record_read("/db", id, 9)?
+        std.sys.Clock.Test.advance(std.time.seconds(3600))
+        let midnight = reading_stats("/db")?
+        assert midnight.today == 0 && midnight.week == 1
+        record_read("/db", id, 9)?
+        std.sys.Clock.Test.advance(std.time.seconds(3 * 86400))
+        record_read("/db", id, 9)?
+        let sunday = reading_stats("/db")?
+        assert sunday.today == 1 && sunday.week == 3
+        std.sys.Clock.Test.advance(std.time.seconds(86400))
+        assert reading_stats("/db")?.week == 0
+        record_read("/db", id, 9)?
+        let monday = reading_stats("/db")?
+        assert monday.today == 1 && monday.week == 1
+    }
+}
+
+test "page reads ignore stray and malformed synced names and reject bad requests" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let id = std.enc.hex_32(std.hash.blake3("book"))
+        let bad: Option<str> = try mobile_request("/db", ["read-page", "../book", "1"])
+        assert bad.is_none()
+        let dir = "/db/stats/1970-01-01"
+        std.sys.Fs.make_dir_all("$dir/$id-1")?
+        for page in ["0", "01", "+1", "-1", "2.tmp", "18446744073709551616"] {
+            let invalid: Option<str> = try mobile_request("/db", ["read-page", id.clone(), page.clone()])
+            assert invalid.is_none()
+            std.sys.write_text("$dir/$id-$page", "")?
+        }
+        std.sys.write_text("$dir/.DS_Store", "")?
+        std.sys.write_text("$dir/not-a-book-1", "")?
+        std.sys.Fs.symlink("$dir/.DS_Store", "$dir/$id-2")?
+        std.sys.Fs.make_dir_all("/db/stats/1970-02-30")?
+        std.sys.write_text("/db/stats/1970-02-30/$id-3", "")?
+        std.sys.Fs.symlink("/db/stats/1970-02-30", "/db/stats/1969-12-31")?
+        assert reading_stats("/db")?.week == 0
+        let report = reading_report("/db")?
+        assert report.total == 0 && report.days == 0 && report.longest == 0 && report.streak == 0
+        merge_records("/db", "/shared")?
+        assert reading_stats("/shared")?.week == 0
+        assert !std.sys.Fs.exists("/shared/stats/1970-02-30/$id-3")?
+    }
+}
+
+test "report separates calendar weeks and months from the rolling seven days and active runs" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, WestClock } {
+        let id = std.enc.hex_32(std.hash.blake3("book"))
+        let other = std.enc.hex_32(std.hash.blake3("another"))
+        record_read("/db", id, 1)?
+        set_done("/db", id, true)?
+        std.sys.Clock.Test.advance(std.time.seconds(3600))
+        record_read("/db", id, 1)?
+        record_read("/db", id, 1)?
+        record_read("/db", other, 1)?
+        set_done("/db", other, true)?
+        std.sys.Clock.Test.advance(std.time.seconds(86400))
+        record_read("/db", id, 2)?
+        std.sys.Clock.Test.advance(std.time.seconds(2 * 86400))
+        record_read("/db", id, 3)?
+        let sunday = reading_report("/db")?
+        assert sunday.week == 5 && sunday.month == 4 && sunday.total == 5
+        std.sys.Clock.Test.advance(std.time.seconds(86400))
+        let monday = std.json.decode<ReadingReport>(mobile_request("/db", ["report"])?)?
+        assert monday.today == 0 && monday.week == 0 && monday.month == 4 && monday.days == 4
+        assert monday.streak == 1 && monday.longest == 3
+        assert monday.finished == 2 && monday.finished_year == 1 && monday.finished_month == 1
+        assert monday.daily.len() == 7 && monday.daily[0].date == "1969-12-30" && monday.daily[6].date == "1970-01-05"
+        assert monday.daily[0].pages == 0 && monday.daily[1].pages == 1 && monday.daily[2].pages == 2
+        assert monday.daily[3].pages == 1 && monday.daily[4].pages == 0 && monday.daily[5].pages == 1 && monday.daily[6].pages == 0
+        record_read("/db", id, 4)?
+        let active = reading_report("/db")?
+        assert active.today == 1 && active.week == 1 && active.streak == 2 && active.longest == 3
+        std.sys.Clock.Test.advance(std.time.seconds(27 * 86400))
+        set_done("/db", other, true)?
+        let feb = reading_report("/db")?
+        assert feb.today == 0 && feb.month == 0 && feb.total == 6 && feb.streak == 0 && feb.longest == 3
+        assert feb.finished_month == 0 && feb.finished_year == 1
+        set_done("/db", id, false)?
+        set_done("/db", id, true)?
+        let again = reading_report("/db")?
+        assert again.finished == 2 && again.finished_month == 1 && again.finished_year == 2
+    }
+}
+
+test "offline undo survives repeated merges and a clock rollback without reviving the original finish date" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let id = std.enc.hex_32(std.hash.blake3("private"))
+        std.sys.Clock.Test.advance(std.time.seconds(31 * 86400))
+        set_done("/phone", id, true)?
+        merge_records("/phone", "/mac")?
+        std.sys.Clock.Test.reset()
+        set_done("/mac", id, false)?
+        merge_records("/phone", "/mac")?
+        merge_records("/mac", "/phone")?
+        assert reading_report("/phone")?.finished == 0 && reading_report("/mac")?.finished == 0
+        set_done("/phone", id, true)?
+        merge_records("/phone", "/mac")?
+        let report = reading_report("/mac")?
+        assert report.finished == 1 && report.finished_month == 1
+    }
+}
+
+test "concurrent completion ties converge regardless of sync order" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let id = std.enc.hex_32(std.hash.blake3("one"))
+        set_done("/phone", id, true)?
+        set_done("/mac", id, false)?
+        merge_records("/mac", "/phone")?
+        merge_records("/phone", "/mac")?
+        assert reading_report("/phone")?.finished == 0 && reading_report("/mac")?.finished == 0
+        set_done("/mac", id, true)?
+        merge_records("/mac", "/phone")?
+        assert reading_report("/phone")?.finished == 1
+    }
+}
+
+test "the report counts distinct books beyond the shelf without access to history or files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        for i in 0..=RECENT_LIMIT {
+            let id = std.enc.hex_32(std.hash.blake3("book $i"))
+            set_done("/db", id, true)?
+            record_read("/db", id, 1)?
+        }
+        let first = std.enc.hex_32(std.hash.blake3("book 0"))
+        set_done("/other", first, true)?
+        merge_records("/db", "/other")?
+        let raw = mobile_request("/other", ["report"])?
+        assert !raw.contains(first)
+        let report = std.json.decode<ReadingReport>(raw)?
+        assert report.finished == RECENT_LIMIT + 1 && report.today == RECENT_LIMIT + 1
+        assert report.finished_year == report.finished && report.finished_month == report.finished
+    }
+}
+
+test "bad completion requests and malformed or linked events cannot change synced counts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let id = std.enc.hex_32(std.hash.blake3("book"))
+        let other = std.enc.hex_32(std.hash.blake3("another"))
+        let bad_id: Option<str> = try mobile_request("/db", ["set-done", "../book", "true"])
+        let bad_flag: Option<str> = try mobile_request("/db", ["set-done", id.clone(), "yes"])
+        assert bad_id.is_none() && bad_flag.is_none()
+        let dir = "/db/completions/$id"
+        std.sys.Fs.make_dir_all("$dir/5.1970-01-01.done")?
+        for name in ["0.1970-01-01.done", "01.1970-01-01.done", "18446744073709551615.1970-01-01.done",
+            "1.1970-02-30.done", "2.1970-01-01.unknown", "3.1970-01-01.done.tmp", ".DS_Store"] {
+            std.sys.write_text("$dir/$name", "")?
+        }
+        std.sys.Fs.make_dir_all("/db/completions/not-a-book")?
+        let file = "/db/completions/not-a-book/4.1970-01-01.done"
+        std.sys.write_text(file, "")?
+        std.sys.Fs.symlink(file, "$dir/4.1970-01-01.done")?
+        std.sys.Fs.symlink("/db/completions/not-a-book", "/db/completions/$other")?
+        assert reading_report("/db")?.finished == 0
+        merge_records("/db", "/shared")?
+        assert !std.sys.Fs.exists("/shared/completions")?
+    }
+}

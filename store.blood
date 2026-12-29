@@ -1,0 +1,246 @@
+namespace oximiter
+
+@derive(std.Json, Eq)
+priv struct Bookmark {
+    location: str,
+    label: str,
+    @std.Json(omit_empty) record: str = "",
+}
+
+// Fractions of the rotated crop box, measured from its top-left corner.
+// PDFKit and Poppler need not agree on character offsets or line breaks.
+@derive(std.Json, Eq, Copy)
+priv struct MarkRect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+@derive(std.Json, Eq)
+priv struct Highlight {
+    start: str,
+    end: str,
+    quote: str,
+    @std.Json(omit_empty) rects: Vec<MarkRect> = [],
+    @std.Json(omit_empty) record: str = "",
+    @std.Json(omit_empty) note: str = "",
+}
+
+@derive(std.Json)
+priv struct ReadingState {
+    position: Option<str> = .None,
+    bookmarks: Vec<Bookmark> = [],
+    highlights: Vec<Highlight> = [],
+}
+
+// Hash the bytes, not the filename, without holding a whole book in memory.
+priv fn document_id(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    hash_document(fd)?
+}
+
+priv fn hash_document(fd: std.os.Fd) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hash = std.hash.Blake3.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    while std.sys.Fs.read_some(fd, mut chunk)? > 0 {
+        hash.update(chunk.view_of())
+        chunk.clear()
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+// Each addition has its own immutable name. Replaying a sync or adding an
+// identical annotation on two machines produces just one record.
+priv fn publish(dir: str, prefix: str, json: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let digest = std.enc.hex_32(std.hash.blake3(json))
+    std.sys.write_text(std.path.join(dir, "$prefix-$digest.json"), json)?
+}
+
+priv fn mark_removed(dir: str, record: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let digest = std.enc.hex_32(std.hash.blake3(std.json.encode(record)))
+    std.sys.Fs.exists(std.path.join(dir, "removed-$digest.json"))?
+}
+
+// A removal names one immutable addition. Restoring the same mark advances
+// its generation instead of erasing history or reviving an offline copy.
+priv fn add_mark(dir: str, kind: str, json: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let digest = std.enc.hex_32(std.hash.blake3(json))
+    let name = "$kind-$digest.json"
+    let generation: u64 = 0
+    while mark_removed(dir, name)? {
+        generation += 1
+        name = "$kind-$generation-$digest.json"
+    }
+    std.sys.write_text(std.path.join(dir, name), json)?
+    move name
+}
+
+priv fn remove_mark(dir: str, record: str) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if !(record.starts_with("bookmark-") || record.starts_with("highlight-")) ||
+        !record.ends_with(".json") || record.contains("/") || !std.sys.Fs.exists(std.path.join(dir, record))? {
+        fail Problem { message: "unknown annotation record" }
+    }
+    publish(dir, "removed", std.json.encode(record))?
+}
+
+priv fn read_record<T: std.Json>(dir: str, name: str) -> T needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let path = std.path.join(dir, name)
+    let raw = std.sys.Fs.read(path)?
+    let digest = std.enc.hex_32(std.hash.blake3(raw))
+    if !name.ends_with("-$digest.json") { fail Problem { message: "damaged record: $path" } }
+    std.json.decode_bytes<T>(raw) catch {
+        std.json.Bad { .. } => fail Problem { message: "invalid record: $path" },
+    }
+}
+
+// Positions and notes use the same ordering, including the digest tie-break
+// for concurrent edits made at the same revision.
+priv struct Latest {
+    revision: u64 = 0,
+    name: str = "",
+}
+
+priv fn record_revision(name: str, text: str) -> u64 fails { Problem } {
+    let revision = std.num.parse_u64(text) ?? 0
+    if revision == 0 || revision == std.u64.MAX { fail Problem { message: "invalid revision: $name" } }
+    revision
+}
+
+priv fn consider_latest(mut best: Latest, name: str, revision: u64) {
+    if revision > best.revision || (revision == best.revision && name > best.name) {
+        best = Latest { revision, name: name.clone() }
+    }
+}
+
+priv fn latest_record(entries: Vec<std.sys.DirEntry>, prefix: str) -> Latest fails { Problem } {
+    let best = Latest {}
+    for entry in entries {
+        let name = entry.name
+        if entry.kind != .File || !name.starts_with(prefix) || !name.ends_with(".json") { continue }
+        let end = name.find_from("-", prefix.len()) ?? name.len()
+        if end == name.len() || name[end + 1..].contains("-") { continue }
+        consider_latest(mut best, name, record_revision(name, name[prefix.len()..end])?)
+    }
+    best
+}
+
+priv fn latest_position(entries: Vec<std.sys.DirEntry>) -> Latest fails { Problem } {
+    latest_record(entries, "position-")?
+}
+
+// Supersede all observed edits even when the wall clock moves backwards.
+priv fn save_revision(dir: str, key: str, text: str, previous: u64 = 0)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let now = std.num.max(std.sys.Clock.wall().ns, 0).to_u64()
+    let revision = std.num.max(now, previous + 1)
+    if revision == std.u64.MAX { fail Problem { message: "invalid revision: $key" } }
+    publish(dir, "$key-$revision", std.json.encode(text))?
+}
+
+priv fn load_state(dir: str) -> ReadingState needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let state = ReadingState {}
+    if !std.sys.Fs.exists(dir)? { return state }
+    let entries = std.sys.Fs.list(dir)?
+    let latest = latest_position(entries)?
+    if latest.revision > 0 { state.position = .Some(read_record<str>(dir, latest.name)?) }
+    let removed = Set.new<str>()
+    let notes = Map.new<str, Latest>()
+    for entry in entries {
+        if entry.kind != .File || !entry.name.ends_with(".json") { continue }
+        if entry.name.starts_with("removed-") {
+            let _ = removed.insert(read_record<str>(dir, entry.name)?)
+        } else if entry.name.starts_with("note-") {
+            index_note(mut notes, entry.name)?
+        }
+    }
+    for entry in entries {
+        if entry.kind != .File || !entry.name.ends_with(".json") || removed.contains(entry.name) { continue }
+        if entry.name.starts_with("bookmark-") {
+            let mark = read_record<Bookmark>(dir, entry.name)?
+            mark.record = entry.name.clone()
+            state.bookmarks.push(move mark)
+        } else if entry.name.starts_with("highlight-") {
+            let mark = read_record<Highlight>(dir, entry.name)?
+            mark.record = entry.name.clone()
+            if notes.get_view(entry.name) is .Some(note) {
+                mark.note = read_record<str>(dir, note.name)?
+            }
+            state.highlights.push(move mark)
+        }
+    }
+    state
+}
+
+priv fn save_position(dir: str, location: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    std.sys.Fs.make_dir_all(dir)?
+    let last = latest_position(std.sys.Fs.list(dir)?)?
+    save_revision(dir, "position", location, last.revision)?
+}
+
+priv fn save_bookmark(dir: str, mark: Bookmark) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    add_mark(dir, "bookmark", std.json.encode(mark))?
+}
+
+priv fn save_highlight(dir: str, mark: Highlight) -> str needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    for rect in mark.rects {
+        if rect.x < 0.0 || rect.y < 0.0 || rect.w <= 0.0 || rect.h <= 0.0 ||
+            rect.x + rect.w > 1.00001 || rect.y + rect.h > 1.00001 {
+            fail Problem { message: "highlight outside the page" }
+        }
+    }
+    // A loaded mark carries presentation fields that are not part of its identity.
+    if !mark.record.is_empty() || !mark.note.is_empty() {
+        let selection = Highlight { start: mark.start.clone(), end: mark.end.clone(),
+            quote: mark.quote.clone(), rects: mark.rects.clone() }
+        return add_mark(dir, "highlight", std.json.encode(selection))?
+    }
+    add_mark(dir, "highlight", std.json.encode(mark))?
+}
+
+priv fn request(root: str, args: Vec<str>, by_id: bool = false) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    if !root.starts_with("/") { fail Problem { message: "expected an absolute database directory" } }
+    if args.is_empty() { fail Problem { message: USAGE } }
+    let count: u64 = match args[0] {
+        "show" => 2,
+        "position" | "remove" => 3,
+        "bookmark" | "note" => 4,
+        "highlight" => if args.len() == 6 { 6 } else { 5 },
+        _ => fail Problem { message: USAGE },
+    }
+    if args.len() != count { fail Problem { message: USAGE } }
+    for i in 0..args.len() {
+        if args[i].is_empty() && !(args[0] == "note" && i == 3) { fail Problem { message: "empty argument" } }
+    }
+    if by_id && !valid_id(args[1]) { fail Problem { message: "invalid document ID" } }
+    let id = if by_id { args[1].clone() } else { document_id(args[1])? }
+    let dir = std.path.join(root, "v1/$id")
+    if args[0] == "show" { return std.json.encode(load_state(dir)?) }
+    if args[0] == "note" {
+        save_note(dir, args[2], args[3])?
+        return ""
+    }
+    if args[0] == "remove" {
+        remove_mark(dir, args[2])?
+        return ""
+    }
+    if args[0] == "position" {
+        save_position(dir, args[2])?
+        return ""
+    }
+    if args[0] == "bookmark" {
+        let mark = Bookmark { location: args[2].clone(), label: args[3].clone() }
+        let _ = save_bookmark(dir, mark)?
+    } else {
+        let rects: Vec<MarkRect> = if args.len() == 6 {
+            std.json.decode<Vec<MarkRect>>(args[5]) catch {
+                std.json.Bad { .. } => fail Problem { message: "invalid highlight rectangles" },
+            }
+        } else { [] }
+        let selection = Highlight { start: args[2].clone(), end: args[3].clone(), quote: args[4].clone(), rects }
+        let _ = save_highlight(dir, selection)?
+    }
+    ""
+}

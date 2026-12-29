@@ -1,0 +1,45 @@
+namespace oximiter
+
+test "find handles typing without reader shortcuts and wraps in document order" {
+    let s = Reader { page: 7, pages: 12 }
+    let scene = ui.Scene.new<Action>(720.0, 600.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let primary = ui.engine.mac_mods(1)
+    scene.input_with(mut s, .Key { key: .Char { ch: 'f' }, mods: primary }, draw, handle)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Commit { text: "book" }, draw, handle)
+    assert s.search.query == "book" && !s.naming && !s.library && s.page == 7
+    s.search.scanned = 12
+    s.search.matches = [MatchPage { page: 7, count: 2, before: 0 }, MatchPage { page: 3, count: 1, before: 2 }]
+    s.search.total = 3
+    s.search.earlier = 1
+    assert search_status(s.search, s.pages) == "2 / 3"
+    scene.input_with(mut s, .Key { key: .Enter }, draw, handle)
+    assert search_status(s.search, s.pages) == "3 / 3"
+    scene.input_with(mut s, .Key { key: .Enter }, draw, handle)
+    assert search_status(s.search, s.pages) == "1 / 3" && s.search.matches[s.search.group].page == 3
+    scene.input_with(mut s, .Key { key: .Enter, mods: ui.Mods { shift: true } }, draw, handle)
+    assert search_status(s.search, s.pages) == "3 / 3" && s.search.index == 1
+    scene.input_with(mut s, .Key { key: .Escape }, draw, handle)
+    assert !s.search.open
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Key { key: .Char { ch: 'f' } }, draw, handle)
+    assert s.mode == .Width
+}
+
+test "editing or clearing a pending search drops stale matches" {
+    let s = Reader { page: 3, pages: 9 }
+    edit_query(mut s, "orbit")
+    s.search.matches.push(MatchPage { page: 3, count: 1, before: 0 })
+    s.search.total = 1
+    s.search.loaded = 3
+    step_match(mut s.search, 9, false)
+    assert !s.search.reveal && s.search.pending == 1
+    edit_query(mut s, "new")
+    assert s.search.pending == 0 && s.search.loaded == 0 && s.search.matches.is_empty()
+    s.search.scanned = 9
+    assert search_status(s.search, 9) == "No matches"
+    edit_query(mut s, "  ")
+    assert !scanning(s.search, 9) && search_status(s.search, 9) == ""
+}

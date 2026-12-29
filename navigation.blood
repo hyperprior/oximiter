@@ -1,0 +1,341 @@
+namespace oximiter
+
+priv const TOOLBAR: f32 = 52.0
+priv const RAIL: f32 = 142.0
+priv const THUMB_ROW: f32 = 156.0
+priv const ACTION_BAR: f32 = 44.0
+priv const MARKS_WIDTH: f32 = 218.0
+
+@derive(Copy, Eq)
+priv enum Fit { Page, Width, Manual }
+
+priv enum Action {
+    Next, Previous, Start, End, Go(u64), Jump, Digit(u64), Confirm, DeleteDigit, Escape,
+    Scroll(f32), Pan(f32, f32), Zoom(f32), FitPage, FitWidth, Rail, Help, Quit,
+    Begin(Point), Extend(Point), Finish(Point), CancelSelection, CopyText, HighlightText,
+    NewBookmark, EditName(str), SaveBookmark, Marks, VisitHighlight(u64), Library,
+    EditNote(str),
+    ScrollPages(f32), GrabPages(f32), DragPages(f32), ReleasePages,
+    AskRemove(str), ConfirmRemove, CancelRemove,
+    Back, OpenWeb, DeletePages, EditRange(str), ReviewCut, SaveCopy,
+    Find, Query(str), Match(bool),
+}
+
+priv struct Reader {
+    pages: u64,
+    page: u64,
+    state: ReadingState = ReadingState {},
+    jobs: Vec<AnnotationJob> = [],
+    drag: Option<Point> = .None,
+    dragged: bool = false,
+    returns: Vec<ReturnPoint> = [],
+    preview: Option<LinkPreview> = .None,
+    web: str = "",
+    deleting: bool = false,
+    page_range: str = "",
+    cut: Option<PageCut> = .None,
+    exporting: bool = false,
+    selection: Option<Highlight> = .None,
+    focus_rect: Option<MarkRect> = .None,
+    naming: bool = false,
+    search: Search = Search {},
+    cache: u64 = 0,
+    name: str = "",
+    marks: bool = false,
+    pending_remove: str = "",
+    library: bool = false,
+    status: str = "",
+    viewport: ui.Size = ui.Size { w: 0.0, h: 0.0 },
+    mode: Fit = .Page,
+    scale: f32 = 1.0,
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    max_x: f32 = 0.0,
+    area: ui.Size = ui.Size { w: 0.0, h: 0.0 },
+    rendered: u64 = 0,
+    align_page: bool = true,
+    sheets: Vec<Sheet> = [],
+    previous_sheet: Option<Sheet> = .None,
+    thumbs: Vec<Tile> = [],
+    thumb_y: f32 = 0.0,
+    thumb_grab: Option<f32> = .None,
+    thumbs_dirty: bool = true,
+    rail: bool = true,
+    dirty: bool = true,
+    help: bool = false,
+    jumping: bool = false,
+    target: u64 = 0,
+}
+
+priv fn rail_height(s: Reader) -> f32 {
+    (s.viewport.h - TOOLBAR - ACTION_BAR).max(1.0)
+}
+
+priv fn rail_limit(s: Reader) -> f32 {
+    (s.pages.to_f32() * THUMB_ROW - rail_height(s)).max(0.0)
+}
+
+priv fn scroll_pages(mut s: Reader, y: f32) {
+    let offset = y.clamp(0.0, rail_limit(s))
+    if offset == s.thumb_y { return }
+    let old = thumbnail_rows(s)
+    s.thumb_y = offset
+    let rows = thumbnail_rows(s)
+    if old.first != rows.first || old.end != rows.end { s.thumbs_dirty = true }
+}
+
+priv fn reveal_offset(s: Reader, page: u64) -> f32 {
+    let top = (page - 1).to_f32() * THUMB_ROW
+    let bottom = top + THUMB_ROW
+    let height = rail_height(s)
+    if top < s.thumb_y || bottom > s.thumb_y + height {
+        return (top - (height - THUMB_ROW) * 0.5).clamp(0.0, rail_limit(s))
+    }
+    s.thumb_y.min(rail_limit(s))
+}
+
+priv fn reveal_page(mut s: Reader) {
+    let offset = reveal_offset(s, s.page)
+    scroll_pages(mut s, offset)
+}
+
+// Uniform rows give constant-time seeking, even for a very long document.
+priv fn thumbnail_rows(s: Reader) -> ui.ListAt {
+    rows_at(s, s.thumb_y)
+}
+
+priv fn rows_at(s: Reader, offset: f32) -> ui.ListAt {
+    let first = (offset / THUMB_ROW).to_u64()
+    let end = std.num.min(s.pages, ((offset + rail_height(s)) / THUMB_ROW).ceil().to_u64())
+    ui.ListAt { first, end, anchor: first, top: first.to_f32() * THUMB_ROW - offset, sticky: .None, count: s.pages }
+}
+
+priv fn scroll_handle(s: Reader) -> ui.Rect {
+    let height = rail_height(s)
+    let size = (height * height / (height + rail_limit(s))).max(28.0).min(height)
+    let y = s.thumb_y / rail_limit(s).max(1.0) * (height - size)
+    ui.Rect.new(2.0, y, 5.0, size)
+}
+
+priv fn drag_pages(mut s: Reader, y: f32) {
+    let .Some(grab) = s.thumb_grab else { return }
+    let travel = (rail_height(s) - scroll_handle(s).h).max(1.0)
+    scroll_pages(mut s, (y - grab) / travel * rail_limit(s))
+}
+
+priv fn fit_viewport(mut s: Reader, viewport: ui.Size, bounds: ui.Size) -> PageLayout {
+    let resized = viewport != s.viewport
+    let old_area = s.area
+    let old_scale = s.scale
+    s.viewport = viewport
+    let rail = if s.marks { MARKS_WIDTH } else if s.rail { RAIL } else { 0.0 }
+    let w = (viewport.w - rail - 32.0).max(1.0)
+    let h = (viewport.h - TOOLBAR - ACTION_BAR - 32.0).max(1.0)
+    s.area = ui.Size { w, h }
+    let layout = page_layout(s, bounds)
+    let width = layout.full.w
+    let height = layout.full.h
+    s.scale = layout.scale
+    if s.align_page {
+        s.y = ((height - h) * 0.5).min(0.0)
+        s.align_page = false
+    } else if old_area != s.area {
+        s.y = (s.y + old_area.h * 0.5) * (s.scale / old_scale) - h * 0.5
+    }
+    if resized { s.thumbs_dirty = true }
+    if s.focus_rect is .Some(r) {
+        s.x = r.x * width - 16.0
+        s.y = if height <= h { (height - h) * 0.5 } else { (r.y * height - 32.0).clamp(0.0, height - h) }
+        s.focus_rect = .None
+    }
+    s.max_x = (width - w).max(0.0)
+    if s.page == 1 { s.y = s.y.max(((height - h) * 0.5).min(0.0)) }
+    if s.page == s.pages { s.y = s.y.min((height - h).max((height - h) * 0.5)) }
+    s.x = s.x.clamp(0.0, s.max_x)
+    layout
+}
+
+priv fn go(mut s: Reader, page: u64) {
+    if page != s.page {
+        s.selection = .None
+        s.drag = .None
+        s.status = ""
+    }
+    s.page = std.num.clamp(page, 1, s.pages)
+    s.x = 0.0
+    s.y = 0.0
+    s.align_page = true
+    s.focus_rect = .None
+    s.dirty = true
+}
+
+priv fn pan(mut s: Reader, dx: f32, dy: f32) {
+    let x = (s.x + dx).clamp(0.0, s.max_x)
+    let y = s.y + dy
+    if x != s.x || y != s.y {
+        s.x = x
+        s.y = y
+        s.dirty = true
+    }
+}
+
+priv fn handle(mut s: Reader, move action: Action, move cmds: ui.Cmds<Action>) -> ui.Cmds<Action> {
+    if s.help && !(action is .Help | .Quit | .Escape | .Library | .Find) { return move cmds }
+    if s.naming && !(action is .EditName(_) | .SaveBookmark | .Escape | .Quit) { return move cmds }
+    if s.deleting && !(action is .EditRange(_) | .ReviewCut | .SaveCopy | .Escape | .Quit) { return move cmds }
+    if !s.web.is_empty() && !(action is .OpenWeb | .Escape | .Quit) { return move cmds }
+    if s.search.open && action is .Escape | .Help | .Jump | .NewBookmark {
+        s.search = Search {}
+        cmds.focus(ui.Id.none())
+        if action is .Escape { return move cmds }
+    }
+    match move action {
+        .Quit => cmds.quit(),
+        .Library => s.library = true,
+        .Help => s.help = !s.help,
+        .Back => link_back(mut s),
+        .OpenWeb => {
+            if !s.web.is_empty() { s.jobs.push(.OpenWeb(std.mem.replace(mut s.web, ""))) }
+        },
+        .DeletePages => {
+            if s.pages == 1 { s.status = "Only one page"; return move cmds }
+            s.status = ""
+            s.deleting = true
+            s.page_range = "${s.page}"
+            cmds.focus(ui.key("root").child("actions").child("range"))
+        },
+        .EditRange(text) => { s.page_range = move text; s.status = "" },
+        .ReviewCut => {
+            s.cut = parse_cut(s.page_range, s.pages)
+            if s.cut.is_some() { cmds.focus(ui.Id.none()) }
+            else { s.status = "Invalid range" }
+        },
+        .SaveCopy => { if s.cut.is_some() { s.exporting = true } },
+        .Find => {
+            s.help = false
+            s.pending_remove = ""
+            s.search.open = true
+            cmds.focus(ui.key("root").child("actions").child("query"))
+        },
+        .Query(text) => edit_query(mut s, move text),
+        .Match(backward) => {
+            s.search.ready_at = 1
+            if s.search.pending != 0 { s.search.pending += if backward { -1 } else { 1 } }
+            else { step_match(mut s.search, s.pages, backward) }
+            cmds.focus(ui.key("root").child("actions").child("query"))
+        },
+        .Escape => {
+            if s.deleting || !s.web.is_empty() {
+                s.deleting = false
+                s.cut = .None
+                s.web = ""
+                s.status = ""
+                cmds.focus(ui.Id.none())
+                return move cmds
+            }
+            if !s.pending_remove.is_empty() { s.pending_remove = ""; return move cmds }
+            s.help = false
+            s.naming = false
+            s.selection = .None
+            s.drag = .None
+            s.status = ""
+        },
+        .Begin(p) => {
+            s.drag = .Some(p)
+            s.dragged = false
+            s.selection = .None
+            s.status = ""
+        },
+        .Extend(p) => pointer_motion(mut s, p, false),
+        .Finish(p) => pointer_motion(mut s, p, true),
+        .CancelSelection => { s.drag = .None; s.selection = .None },
+        .CopyText => s.jobs.push(.CopyText),
+        .HighlightText => s.jobs.push(.HighlightText),
+        .NewBookmark => {
+            s.naming = true
+            s.name = ""
+            cmds.focus(ui.key("root").child("actions").child("name"))
+        },
+        .EditName(text) => s.name = move text,
+        .SaveBookmark => {
+            let label = if s.name.trim().is_empty() { "Page ${s.page}" } else { s.name.trim() }
+            s.jobs.push(.Bookmark(Bookmark { location: "page:${s.page}", label }))
+            s.naming = false
+        },
+        .Marks => { s.marks = !s.marks; s.pending_remove = ""; s.dirty = true },
+        .EditNote(record) => s.jobs.push(.EditNote(move record)),
+        .AskRemove(record) => s.pending_remove = move record,
+        .CancelRemove => s.pending_remove = "",
+        .ConfirmRemove => {
+            if !s.pending_remove.is_empty() {
+                s.jobs.push(.Remove(std.mem.replace(mut s.pending_remove, "")))
+            }
+        },
+        .VisitHighlight(i) => {
+            let mark = s.state.highlights[i]
+            let page = location_page(mark.start)
+            let rect = mark.rects.get_cloned(0)
+            go(mut s, page)
+            s.focus_rect = rect
+        },
+        .Next => { if s.page < s.pages { go(mut s, s.page + 1) } },
+        .Previous => { if s.page > 1 { go(mut s, s.page - 1) } },
+        .Go(n) => go(mut s, n),
+        .Start => go(mut s, 1),
+        .End => go(mut s, if s.target > 0 { s.target } else { s.pages }),
+        .Jump => {
+            if s.jumping { go(mut s, std.num.max(1, s.target)) }
+            else { s.jumping = true; return move cmds }
+        },
+        .Digit(d) => {
+            if d == 0 && !s.jumping { s.mode = .Page; go(mut s, s.page) }
+            else {
+                s.jumping = true
+                if s.target < 1000000000 { s.target = s.target * 10 + d }
+                return move cmds
+            }
+        },
+        .DeleteDigit => {
+            if s.jumping { s.target /= 10; return move cmds }
+            link_back(mut s)
+        },
+        .Confirm => { if s.target > 0 { go(mut s, s.target) } },
+        .Rail => {
+            s.rail = s.marks || !s.rail
+            s.pending_remove = ""
+            s.marks = false
+            s.dirty = true
+            if s.rail { reveal_page(mut s) }
+        },
+        .ScrollPages(dy) => { scroll_pages(mut s, s.thumb_y + dy); return move cmds },
+        .GrabPages(y) => {
+            let bar = scroll_handle(s)
+            let within = y - bar.y
+            s.thumb_grab = .Some(if within >= 0.0 && within <= bar.h { within } else { bar.h / 2.0 })
+            drag_pages(mut s, y)
+        },
+        .DragPages(y) => drag_pages(mut s, y),
+        .ReleasePages => s.thumb_grab = .None,
+        .FitPage => { s.mode = .Page; go(mut s, s.page) },
+        .FitWidth => {
+            s.mode = if s.mode == .Width { .Page } else { .Width }
+            go(mut s, s.page)
+        },
+        .Zoom(factor) => {
+            let scale = (s.scale * factor).clamp(0.05, 12.0)
+            let delta = scale / s.scale
+            let cx = s.area.w * 0.5
+            let cy = s.area.h * 0.5
+            s.x = (s.x + cx) * delta - cx
+            s.y = (s.y + cy) * delta - cy
+            s.mode = .Manual
+            s.scale = scale
+            s.dirty = true
+        },
+        .Pan(dx, dy) => pan(mut s, dx, dy),
+        .Scroll(dy) => pan(mut s, 0.0, dy),
+    }
+    s.jumping = false
+    s.target = 0
+    move cmds
+}

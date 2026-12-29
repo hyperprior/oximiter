@@ -1,0 +1,40 @@
+namespace oximiter
+
+test "deleting a highlight and a bookmark survives replay and permits intentional re-addition" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("/read.pdf", "shared book")?
+        let dir = "/a/v1/${document_id("/read.pdf")?}"
+        let mark = Bookmark { location: "page:2", label: "A" }
+        let old = save_bookmark(dir, mark)?
+        let keep = save_bookmark(dir, Bookmark { location: "page:2", label: "B" })?
+        let highlight = Highlight { start: "page:2", end: "page:2", quote: "a passage" }
+        let ink = save_highlight(dir, highlight)?
+        save_note(dir, ink, "old generation")?
+        save_position(dir, "page:5")?
+        let original = load_state(dir)?
+        assert original.highlights[0].record == ink
+        let _ = request("/a", ["remove", "/read.pdf", old.clone()])?
+        let _ = request("/a", ["remove", "/read.pdf", ink.clone()])?
+        let stale: Option<str> = try request("/a", ["note", "/read.pdf", ink.clone(), "too late"])
+        assert stale.is_none()
+        let deleted = load_state(dir)?
+        assert deleted.position == .Some("page:5") && deleted.highlights.is_empty()
+        assert deleted.bookmarks.len() == 1 && deleted.bookmarks[0].record == keep
+        std.sys.Fs.make_dir_all("/b")?
+        for e in std.sys.Fs.list(dir)? {
+            let _ = std.sys.Fs.copy_file("$dir/${e.name}", "/b/${e.name}")?
+        }
+        assert load_state("/b")?.highlights.is_empty() && load_state("/b")?.bookmarks.len() == 1
+        let restored = save_bookmark("/b", mark)?
+        let new_ink = save_highlight("/b", highlight)?
+        assert restored != old && ink != new_ink
+        remove_mark("/b", old)?
+        remove_mark("/b", ink)?
+        assert load_state("/b")?.bookmarks.len() == 2 && load_state("/b")?.highlights[0].record == new_ink
+        assert load_state("/b")?.highlights[0].note.is_empty()
+        save_note("/b", new_ink, "new generation")?
+        assert load_state("/b")?.highlights[0].note == "new generation"
+        let invalid: Option<str> = try request("/a", ["remove", "/read.pdf", "bookmark-../../outside.json"])
+        assert invalid.is_none()
+    }
+}

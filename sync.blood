@@ -1,0 +1,110 @@
+namespace oximiter
+
+// Only relative PDF paths cross devices. The folder containing the database
+// is the root granted in Files, not necessarily the same path on two hosts.
+priv fn portable_pdf(path: str) -> bool {
+    !path.starts_with("/") && !path.starts_with("../") && std.path.normalize(path) == path &&
+        std.text.eq_ignore_ascii_case(std.path.extension(path) ?? "", "pdf")
+}
+
+priv fn valid_id(id: [u8]) -> bool {
+    if id.len != 64 { return false }
+    for c in id {
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+// Every installation publishes just its own bounded list, never a shared
+// read-modify-write file. The writer token stays beside the local history.
+priv fn publish_books(root: str, history: str, books: Vec<Recent>)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    // Foundation can spell /private/var as /var. Resolve both sides using
+    // the same filesystem before computing or checking a relative path.
+    let base = std.path.resolve(std.path.parent(root) ?? "/")?
+    let portable: Vec<Recent> = []
+    for book in books {
+        let relative = std.path.relative(base, book.path)
+        if !portable_pdf(relative) { continue }
+        portable.push(Recent { path: move relative, id: book.id.clone(), pages: book.pages, opened: book.opened })
+    }
+    let token = "$history.writer"
+    if !std.sys.Fs.exists(token)? {
+        let stamp = std.sys.Clock.wall().ns
+        std.sys.write_text(token, "$history:$stamp")?
+    }
+    let writer = std.enc.hex_32(std.hash.blake3(std.sys.Fs.read(token)?))
+    std.sys.Fs.make_dir_all("$root/shelves")?
+    std.sys.write_text("$root/shelves/$writer.json", std.json.encode(portable))?
+}
+
+priv fn shared_books(root: str, mut books: Vec<Recent>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "$root/shelves"
+    if !std.sys.Fs.exists(dir)? { return }
+    let base = std.path.resolve(std.path.parent(root) ?? "/")?
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.kind != .File || !entry.name.ends_with(".json") { continue }
+        let raw = std.sys.Fs.read("$dir/${entry.name}") catch { std.sys.IoError { .. } => { continue } }
+        let list = std.json.decode_bytes<Vec<Recent>>(raw) catch { std.json.Bad { .. } => { continue } }
+        for item in move list {
+            if item.pages == 0 || !valid_id(item.id) || !portable_pdf(item.path) { continue }
+            let path = std.path.join(base, item.path)
+            // Do not let a synced symlink grant a shortcut outside the library.
+            let resolved = std.path.resolve(path) catch { std.sys.IoError { .. } => { continue } }
+            if !portable_pdf(std.path.relative(base, resolved)) { continue }
+            item.path = move path
+            books.push(move item)
+        }
+    }
+    books.sort_by({ a, b =>
+        if a.opened > b.opened { return .Less }
+        if a.opened < b.opened { return .Greater }
+        std.text.cmp(a.path, b.path)
+    })
+}
+
+// Page and completion markers are fully described by two validated names.
+// Recreate the empty markers; never copy arbitrary synced file contents.
+priv fn merge_markers(base: str, target: str, valid_key: str -> bool, valid_marker: std.sys.DirEntry -> bool)
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if !marker_dir(base)? { return }
+    for group in std.sys.Fs.list(base)? {
+        if group.kind != .Dir || !valid_key(group.name) { continue }
+        let dest = ""
+        for entry in std.sys.Fs.list("$base/${group.name}")? {
+            if !valid_marker(entry) { continue }
+            if dest.is_empty() { dest = prepare_markers(target, group.name)? }
+            write_marker("$dest/${entry.name}")?
+        }
+    }
+}
+
+// v1 records are immutable. Merging is a union, including deletions and
+// earlier positions and notes; never overwrite a record or remove the source.
+priv fn merge_records(source: str, root: str) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if source == root { return }
+    merge_markers("$source/stats", "$root/stats", { name =>
+        let date: Option<std.time.Date> = try std.time.parse_date(name)
+        date.is_some()
+    }, { entry => read_marker(entry) })?
+    merge_markers("$source/completions", "$root/completions",
+        { name => valid_id(name) }, { entry => completion_event(entry).revision != 0 })?
+    if !std.sys.Fs.exists("$source/v1")? { return }
+    for doc in std.sys.Fs.list("$source/v1")? {
+        if doc.kind != .Dir || !valid_id(doc.name) { continue }
+        let from = "$source/v1/${doc.name}"
+        let to = "$root/v1/${doc.name}"
+        std.sys.Fs.make_dir_all(to)?
+        for entry in std.sys.Fs.list(from)? {
+            let name = entry.name
+            if entry.kind != .File || !name.ends_with(".json") || !(name.starts_with("position-") ||
+                name.starts_with("bookmark-") || name.starts_with("highlight-") || name.starts_with("note-") ||
+                name.starts_with("removed-")) { continue }
+            if std.sys.Fs.exists("$to/$name")? { continue }
+            let raw = std.sys.Fs.read("$from/$name")?
+            let digest = std.enc.hex_32(std.hash.blake3(raw))
+            if !name.ends_with("-$digest.json") { fail Problem { message: "damaged record: $from/$name" } }
+            std.sys.Fs.write("$to/$name", raw)?
+        }
+    }
+}

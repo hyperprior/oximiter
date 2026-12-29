@@ -1,0 +1,177 @@
+namespace oximiter
+
+@derive(Copy, Eq)
+priv enum ShelfFilter { Reading, All, Done }
+
+priv enum LibraryAction {
+    Browse, Back, Resume(u64), Edit(str), Submit, Up, Folder, Choose(u64), Refresh, Quit,
+    Filter(ShelfFilter), Completion(u64), Stats,
+}
+
+priv struct Library {
+    items: Vec<ShelfItem>,
+    filter: ShelfFilter = .Reading,
+    visible: Vec<u64> = [],
+    changing: Option<u64> = .None,
+    stats_open: bool = false,
+    report: Option<ReadingReport> = .None,
+    stats: Option<ReadingStats> = .None,
+    folder: str = "",
+    files: Vec<std.sys.DirEntry> = [],
+    input: str = "",
+    error: str = "",
+    browsing: bool = false,
+    browse_requested: bool = false,
+    pending: Option<str> = .None,
+    refresh: bool = false,
+}
+
+// Keep row numbers and shortcuts in the same filtered order without
+// duplicating books or changing the order in the recent history.
+priv fn filter_books(mut s: Library, filter: ShelfFilter) {
+    s.filter = filter
+    s.visible.clear()
+    for i in 0..s.items.len() {
+        if filter == .All || s.items[i].done == (filter == .Done) { s.visible.push(i) }
+    }
+}
+
+priv fn library_input(mut s: Library, move action: LibraryAction, move cmds: ui.Cmds<LibraryAction>)
+    -> ui.Cmds<LibraryAction> {
+    match move action {
+        .Quit => cmds.quit(),
+        .Refresh => s.refresh = true,
+        .Back => { s.browsing = false; s.stats_open = false; s.report = .None; s.error = "" },
+        .Stats => { s.stats_open = true; s.refresh = true },
+        .Filter(filter) => {
+            s.stats_open = false
+            s.report = .None
+            s.error = ""
+            filter_books(mut s, filter)
+        },
+        .Completion(i) => s.changing = .Some(i),
+        .Browse => s.browse_requested = true,
+        .Resume(i) => {
+            let item = s.items[i]
+            if item.available { s.pending = .Some(item.book.path.clone()) }
+            else {
+                s.error = "File missing. Use Open PDF to find the book in its new location."
+            }
+        },
+        .Edit(value) => s.input = move value,
+        .Submit => { if !s.input.is_empty() { s.pending = .Some(s.input.clone()) } },
+        .Up => s.pending = .Some(std.path.parent(s.folder) ?? "/"),
+        .Folder => s.pending = .Some("~"),
+        .Choose(i) => s.pending = .Some(std.path.join(s.folder, s.files[i].name)),
+    }
+    move cmds
+}
+
+priv fn browse_folder(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(path)?
+    let files: Vec<std.sys.DirEntry> = []
+    for entry in move entries {
+        if entry.hidden || entry.name.starts_with(".") { continue }
+        if entry.kind == .Dir || entry.kind == .Symlink ||
+            (entry.kind == .File && std.text.eq_ignore_ascii_case(std.path.extension(entry.name) ?? "", "pdf")) {
+            files.push(move entry)
+        }
+    }
+    files.sort_by({ a, b =>
+        if a.kind == .Dir && b.kind != .Dir { return .Less }
+        if a.kind != .Dir && b.kind == .Dir { return .Greater }
+        std.text.cmp(a.name, b.name)
+    })
+    move files
+}
+
+priv fn library_path(home: str, folder: str, input: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if input == "~" { return home.clone() }
+    if input.starts_with("~/") { return std.path.resolve("$home${input[1..]}")? }
+    std.path.resolve(std.path.join(folder, input))?
+}
+
+priv fn visit_path(mut s: Library, home: str, input: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = library_path(home, s.folder, input)?
+    if std.sys.Fs.stat(path)?.kind != .Dir { return .Some(move path) }
+    s.files = browse_folder(path)?
+    s.folder = move path
+    s.input = ""
+    s.browsing = true
+    s.error = ""
+    .None
+}
+
+priv fn library(root: str, local: LocalFiles, home: str, mut window: ui.Window, mut viewport: ui.Size,
+    mut filter: ShelfFilter, move error: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, MacRaster } {
+    let _ = window.set_title("Oximiter")
+    let items = shelf(root, local.history, local.shared) catch {
+        Problem { message } => { error = move message; [] },
+        std.sys.IoError { kind, .. } => { error = "Recent books: ${kind.message()}"; [] },
+    }
+    let stats: Option<ReadingStats> = try reading_stats(root)
+    let s = Library { items, error, stats }
+    filter_books(mut s, filter)
+    defer { filter = s.filter }
+    let scene = ui.Scene.new<LibraryAction>(viewport.w, viewport.h)
+    defer { viewport = scene.vp() }
+    let events = Vec.filled(128, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    loop {
+        if std.os.target() == .MacOs {
+            let path: Vec<u8> = []
+            let length = MacRaster.open_path(mut path)
+            if length > 0 {
+                path.resize_u8(length, 0)
+                let _ = MacRaster.open_path(mut path)
+                return .Some(std.text.from_utf8(path) ?? "")
+            }
+        }
+        let frame = scene.step_host_with(s, mut window, draw_library)
+        present(mut window, mut scene, frame)
+        if !window.poll_inputs_with(100, mut events.slice_mut(0, 128), mut scene, mut s, ui.OutlineText {}, draw_library, library_input) {
+            return .None
+        }
+        if s.changing is .Some(i) {
+            s.changing = .None
+            let item = s.items[i]
+            set_done(root, item.book.id, !item.done) catch {
+                Problem { message } => { s.error = move message; scene.invalidate(); continue },
+                std.sys.IoError { kind, .. } => { s.error = "Book status: ${kind.message()}"; scene.invalidate(); continue },
+            }
+            s.items[i].done = !s.items[i].done
+            s.error = ""
+            let selected = s.filter
+            filter_books(mut s, selected)
+            scene.invalidate()
+        }
+        if s.refresh {
+            s.refresh = false
+            s.error = ""
+            scene.invalidate()
+            if s.stats_open {
+                s.report = try reading_report(root)
+                if s.report.is_none() { s.error = "Could not load reading stats. Press R to retry." }
+                continue
+            }
+            s.stats = try reading_stats(root)
+            s.items = shelf(root, local.history, local.shared) catch {
+                Problem { message } => { s.error = move message; continue },
+                std.sys.IoError { kind, .. } => { s.error = kind.message(); continue },
+            }
+            let selected = s.filter
+            filter_books(mut s, selected)
+        }
+        if s.browse_requested {
+            s.browse_requested = false
+            if std.os.target() == .MacOs && MacRaster.browse() != 0 { continue }
+            s.pending = .Some(if s.folder.is_empty() { "." } else { s.folder.clone() })
+        }
+        let .Some(path) = move std.mem.replace(mut s.pending, .None) else { continue }
+        let choice = visit_path(mut s, home, path) catch {
+            std.sys.IoError { kind, .. } => { s.error = "${kind.message()}: $path"; .None },
+        }
+        if choice.is_some() { return move choice }
+        scene.invalidate()
+    }
+}

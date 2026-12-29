@@ -1,0 +1,51 @@
+namespace oximiter
+
+test "local config expands the home directory but accepts a separate sync volume" {
+    provide { std.sys.MemFs } {
+        assert database_config("/home/a")?.database == "/home/a/.local/share/oximiter"
+        let path = "/home/a/.config/oximiter/config.json"
+        std.sys.write_text(path, r#"{"database":"/Sync Folder/Books"}"#)?
+        assert database_config("/home/a")?.database == "/Sync Folder/Books"
+        std.sys.write_text(path, r#"{"database":"relative"}"#)?
+        let invalid: Option<Config> = try database_config("/home/a")
+        assert invalid.is_none()
+    }
+}
+
+test "a renamed book resumes, but a replacement at the same path starts fresh" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("/one.epub", "first edition")?
+        let _ = request("/db", ["position", "/one.epub", "epubcfi(/6/4!/4/2:8)"])?
+        std.sys.Fs.rename("/one.epub", "/other.epub")?
+        std.sys.write_text("/one.epub", "second edition")?
+        let fresh = std.json.decode<ReadingState>(request("/db", ["show", "/one.epub"])?)?
+        assert fresh.position.is_none()
+        let resumed = std.json.decode<ReadingState>(request("/db", ["show", "/other.epub"])?)?
+        assert resumed.position == .Some("epubcfi(/6/4!/4/2:8)")
+    }
+}
+
+test "offline additions converge, ties are stable and a later save can move backwards" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("/paper.pdf", "same bytes")?
+        let _ = request("/a", ["position", "/paper.pdf", "page:20"])?
+        let _ = request("/b", ["position", "/paper.pdf", "page:30"])?
+        let _ = request("/a", ["bookmark", "/paper.pdf", "page:12", "Proof"])?
+        let _ = request("/b", ["highlight", "/paper.pdf", "12:5", "12:10", "lemma"])?
+        let id = document_id("/paper.pdf")?
+        let a = "/a/v1/$id"
+        let b = "/b/v1/$id"
+        let left = std.sys.Fs.list(a)?
+        let right = std.sys.Fs.list(b)?
+        for e in left { let _ = std.sys.Fs.copy_file("$a/${e.name}", "$b/${e.name}")? }
+        for e in right { let _ = std.sys.Fs.copy_file("$b/${e.name}", "$a/${e.name}")? }
+        let _ = request("/b", ["bookmark", "/paper.pdf", "page:12", "Proof"])?
+        let state = load_state(a)?
+        assert std.json.encode(state) == std.json.encode(load_state(b)?)
+        assert state.position == .Some("page:20") || state.position == .Some("page:30")
+        assert state.bookmarks.len() == 1 && state.bookmarks[0].label == "Proof"
+        assert state.highlights.len() == 1 && state.highlights[0].quote == "lemma"
+        let _ = request("/a", ["position", "/paper.pdf", "page:2"])?
+        assert load_state(a)?.position == .Some("page:2")
+    }
+}

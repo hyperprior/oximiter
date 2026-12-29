@@ -1,0 +1,144 @@
+namespace oximiter
+
+priv fn draw_library(s: Library, mut v: ui.View<LibraryAction>) {
+    let plain = ui.Mods {}
+    v.key(.Char { ch: 'q' }, ui.Mods { cmd: true }, .Quit)
+    if s.browsing {
+        v.key(.Escape, plain, .Back)
+        v.key(.Enter, plain, .Submit)
+    } else if s.stats_open {
+        v.key(.Escape, plain, .Back)
+        v.key(.Char { ch: 'q' }, plain, .Quit)
+        v.key(.Char { ch: 'r' }, plain, .Refresh)
+    } else {
+        v.key(.Char { ch: 'q' }, plain, .Quit)
+        v.key(.Char { ch: 'o' }, plain, .Browse)
+        v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .Browse)
+        v.key(.Char { ch: 'r' }, plain, .Refresh)
+        v.key(.Char { ch: 's' }, plain, .Stats)
+        v.key(.Enter, plain, if s.visible.is_empty() { .Browse } else { .Resume(s.visible[0]) })
+        for i in 0..std.num.min(s.visible.len(), 9) {
+            v.key(.Char { ch: '1' + i.to_u32() }, plain, .Resume(s.visible[i]))
+        }
+    }
+    let accent = ui.Color.srgb(249, 198, 125, 1.0)
+    let canvas = v.style(ui.Style { bg: .Some(ui.Color.srgb(24, 26, 28, 1.0)) })
+    let bar = v.style(ui.Style { bg: .Some(ui.Color.srgb(34, 37, 40, 1.0)) })
+    let muted = v.style(ui.Style { color: .Some(ui.Color.srgb(168, 175, 180, 1.0)), font: ui.Font { size_pt: 12.0 } })
+    let heading = v.style(ui.Style { font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 22.0 } })
+    let title = v.style(ui.Style { font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 15.0 } })
+    let ink = v.style(ui.Style { color: .Some(accent), font: ui.Font { face: ui.FACE_MEDIUM, tabular_digits: true } })
+    let button = v.style(ui.Style {
+        pad: ui.Insets.xy(14.0, 8.0), radius: 6.0, bg: .Some(ui.Color.srgb(66, 54, 40, 1.0)),
+        color: .Some(accent), hover_bg: .Some(ui.Color.srgb(88, 70, 46, 1.0)),
+    })
+    let secondary = v.style(ui.Style { bg: .Some(ui.Color.srgb(47, 51, 55, 1.0)), color: .Some(ui.Color.srgb(224, 227, 229, 1.0)),
+        pad: ui.Insets.xy(12.0, 7.0), radius: 6.0, hover_bg: .Some(ui.Color.srgb(65, 69, 73, 1.0)) })
+    let row = v.style(ui.Style {
+        radius: 8.0, clip_children: true, bg: .Some(ui.Color.srgb(35, 38, 41, 1.0)),
+        hover_bg: .Some(ui.Color.srgb(47, 51, 55, 1.0)),
+    })
+    let clip = v.style(ui.Style { clip_children: true })
+    let margin = ((v.width() - 760.0) * 0.5).max(22.0)
+    let left = if std.os.target() == .MacOs { 84.0 } else { 22.0 }
+    v.col("library", ui.Box { h: .Fill, style: canvas }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed { pt: TOOLBAR }, style: bar, align: .Center, gap: 10.0, pad: ui.Insets { left, right: 22.0 } }) { mut v =>
+            v.label_styled("Oximiter", title)
+            v.space()
+            if s.browsing || s.stats_open { v.button_styled("back", "Recent books", button, .Back) }
+            else {
+                v.button_styled("stats", "Stats", secondary, .Stats)
+                v.button_styled("browse", "Open PDF…", button, .Browse)
+            }
+        }
+        v.col("body", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.xy(margin, 22.0) }) { mut v =>
+            if !s.error.is_empty() {
+                v.row("error", ui.Box { h: .Fixed { pt: 22.0 }, style: clip }) { mut v => v.label_styled(s.error, ink) }
+            }
+            if s.stats_open {
+                if s.report is .Some(report) { draw_report(report, mut v, heading, title, muted, button) }
+            } else if s.browsing {
+                v.row("location", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.button_styled("up", "Up", button, .Up)
+                    v.button_styled("home", "Home folder", button, .Folder)
+                    v.col("path", ui.Box { style: clip }) { mut v => v.label(s.folder) }
+                }
+                v.row("input", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.field("path", "PDF or folder path", s.input, ui.FieldSpec {}, { move t => .Edit(move t) })
+                    v.on_key(.Enter, plain, .Submit)
+                    v.on_key(.Escape, plain, .Back)
+                    v.button_styled("open", "Open", button, .Submit)
+                }
+                v.scroll(s.folder, ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+                    if s.files.is_empty() { v.label_styled("No PDFs or folders here.", muted) }
+                    for i in 0..s.files.len() {
+                        let file = s.files[i]
+                        let kind = if file.kind == .Dir { "Folder" } else if file.kind == .Symlink { "Link" } else { "PDF" }
+                        v.row("file$i", ui.Box { style: row, h: .Fixed { pt: 42.0 }, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                            v.on_click(.Choose(i))
+                            v.text_box("kind", kind, .Fixed { pt: 68.0 }, .Hug, if file.kind == .Dir { muted } else { ink })
+                            v.label(file.name)
+                        }
+                    }
+                }
+            } else {
+                v.row("heading", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    v.label_styled("Recent books", heading)
+                    v.space()
+                    if s.stats is .Some(stats) {
+                        v.label_styled("Pages read", muted)
+                        v.label_styled("Today  ${stats.today}", ink)
+                        v.label_styled("This week  ${stats.week}", ink)
+                    } else { v.label_styled("Reading stats unavailable", muted) }
+                }
+                v.row("filters", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    for filter in [ShelfFilter.Reading, ShelfFilter.All, ShelfFilter.Done] {
+                        let label = match filter { .Reading => "Reading", .All => "All", .Done => "Done" }
+                        v.button_styled(label, label, if s.filter == filter { button } else { secondary }, .Filter(filter))
+                    }
+                }
+                if s.items.is_empty() {
+                    v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+                        v.label_styled("Open a PDF to start reading", title)
+                        v.label_styled("Your books and last-read pages will appear here.", muted)
+                        v.button_styled("first", "Browse PDFs", button, .Browse)
+                    }
+                } else if s.visible.is_empty() {
+                    v.col("filtered", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+                        v.label_styled(if s.filter == .Done { "No recent books marked done" } else { "All recent books are done" }, title)
+                        v.button_styled("all", "Show all books", button, .Filter(.All))
+                    }
+                } else {
+                    v.scroll("books", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+                        for i in 0..s.visible.len() {
+                            let index = s.visible[i]
+                            let item = s.items[index]
+                            let book = item.book
+                            let name = std.path.file_name(book.path) ?? book.path.clone()
+                            let folder = std.path.parent(book.path) ?? ""
+                            let progress = if item.page == 0 { "Page unavailable" } else { "Page ${item.page} / ${book.pages}" }
+                            v.row(book.id, ui.Box { style: row, h: .Fixed { pt: 76.0 }, align: .Center, gap: 12.0, pad: ui.Insets { right: 12.0 } }) { mut v =>
+                                v.row("open", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets { left: 16.0 } }) { mut v =>
+                                    v.on_click(.Resume(index))
+                                    v.text_box("key", "${i + 1}", .Fixed { pt: 22.0 }, .Hug, muted)
+                                    v.col("details", ui.Box { gap: 6.0, style: clip }) { mut v =>
+                                        v.label_styled(name, title)
+                                        v.label_styled(folder, muted)
+                                    }
+                                    v.col("progress", ui.Box { w: .Hug, gap: 6.0, align: .End }) { mut v =>
+                                        v.label_styled(progress, ink)
+                                        if !item.available { v.label_styled("File missing", muted) }
+                                        else if item.done { v.label_styled("Done", muted) }
+                                        else if i == 0 { v.label_styled("Continue  ↵", muted) }
+                                    }
+                                }
+                                v.button_styled("completion", if item.done { "Undo done" } else { "Mark done" }, secondary, .Completion(index))
+                            }
+                        }
+                    }
+                }
+                v.label_styled("O   Open PDF     ·     1–9   Open recent     ·     S   Stats     ·     R   Refresh     ·     Q   Quit", muted)
+            }
+        }
+    }
+}

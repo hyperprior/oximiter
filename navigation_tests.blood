@@ -1,0 +1,89 @@
+namespace oximiter
+
+test "native shortcuts jump, clamp page turns and pan a zoomed page before turning" {
+    let s = Reader { page: 1, pages: 21 }
+    let scene = ui.Scene.new<Action>(900.0, 700.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Key { key: .Left }, draw, handle)
+    assert s.page == 1
+    scene.input_with(mut s, .Key { key: .Char { ch: '1' } }, draw, handle)
+    scene.input_with(mut s, .Key { key: .Char { ch: '3' } }, draw, handle)
+    scene.input_with(mut s, .Key { key: .Char { ch: 'G' }, mods: ui.Mods { shift: true } }, draw, handle)
+    assert s.page == 13
+    scene.input_with(mut s, .Key { key: .Char { ch: 'f' } }, draw, handle)
+    let size = fit_viewport(mut s, scene.vp(), ui.Size { w: 600.0, h: 900.0 })
+    assert size.full.w == 726.0 && size.full.h > s.area.h + 80.0
+    scene.input_with(mut s, .Key { key: .Char { ch: 'j' } }, draw, handle)
+    assert s.page == 13 && s.y == 80.0
+    scene.input_with(mut s, .Key { key: .Right }, draw, handle)
+    assert s.page == 14 && s.y == 0.0
+    scene.input_with(mut s, .Key { key: .End }, draw, handle)
+    scene.input_with(mut s, .Key { key: .Space }, draw, handle)
+    assert s.page == 21
+    scene.input_with(mut s, .Key { key: .Char { ch: 'g' } }, draw, handle)
+    scene.input_with(mut s, .Key { key: .Char { ch: 'g' } }, draw, handle)
+    assert s.page == 1
+}
+
+test "thumbnail scrolling reaches the last page without turning and follows a keyboard jump" {
+    let s = Reader { page: 1, pages: 300 }
+    let scene = ui.Scene.new<Action>(900.0, 700.0)
+    let shell = ui.FakeShell {}
+    let bounds = ui.Size { w: 600.0, h: 900.0 }
+    let _ = fit_viewport(mut s, scene.vp(), bounds)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Wheel { x: 60.0, y: 140.0, dy: 100000.0 }, draw, handle)
+    assert s.page == 1 && s.thumb_y == rail_limit(s)
+    let rows = thumbnail_rows(s)
+    assert rows.end == 300 && rows.first > 290
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Down { x: 60.0, y: 580.0 }, draw, handle)
+    scene.input_with(mut s, .Up { x: 60.0, y: 580.0 }, draw, handle)
+    assert s.page == 300
+    s.rendered = 300
+    scene.input_with(mut s, .Key { key: .Home }, draw, handle)
+    let _ = fit_viewport(mut s, scene.vp(), bounds)
+    reveal_page(mut s)
+    assert s.page == 1 && s.thumb_y == 0.0
+    let _ = fit_viewport(mut s, ui.Size { w: 900.0, h: 2000.0 }, bounds)
+    assert thumbnail_rows(s).end == 13
+}
+
+test "primary zoom works with shifted plus, keypad plus, equals and minus" {
+    let s = Reader { page: 1, pages: 2, scale: 1.0 }
+    let scene = ui.Scene.new<Action>(900.0, 700.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let unshifted: [u32; 2] = ['+', '=']
+    for primary in [true, false] {
+        let mods = ui.Mods { cmd: primary }
+        for key in unshifted {
+            scene.input_with(mut s, .Key { key: .Char { ch: key }, mods }, draw, handle)
+            assert s.scale > 1.1 && s.mode == .Manual
+            scene.input_with(mut s, .Key { key: .Char { ch: '-' }, mods }, draw, handle)
+            assert (s.scale - 1.0).abs() < 0.0001
+        }
+        scene.input_with(mut s, .Key { key: .Char { ch: '+' }, mods: ui.Mods { shift: true, ..mods } }, draw, handle)
+        assert s.scale > 1.1
+        scene.input_with(mut s, .Key { key: .Char { ch: '-' }, mods }, draw, handle)
+        assert (s.scale - 1.0).abs() < 0.0001
+    }
+    scene.input_with(mut s, .Key { key: .Char { ch: '=' }, mods: ui.Mods { cmd: true, shift: true } }, draw, handle)
+    assert s.scale > 1.1
+}
+
+test "wheel and keyboard motion continue past a fitted sheet and over the gutter" {
+    let s = Reader { page: 1, pages: 8 }
+    let scene = ui.Scene.new<Action>(900.0, 700.0)
+    let shell = ui.FakeShell {}
+    let layout = fit_viewport(mut s, scene.vp(), ui.Size { w: 600.0, h: 900.0 })
+    s.sheets.push(Sheet { tile: Tile { page: 1, size: layout.full }, full: layout.full, x: 0.0, y: 0.0 })
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Wheel { x: 490.0, y: 210.0, dy: 90.0 }, draw, handle)
+    assert s.y == 90.0
+    scene.input_with(mut s, .Wheel { x: 160.0, y: 210.0, dy: 80.0 }, draw, handle)
+    assert s.y == 170.0
+    scene.input_with(mut s, .Key { key: .Char { ch: 'k' } }, draw, handle)
+    assert s.y == 90.0
+}

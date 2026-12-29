@@ -1,0 +1,108 @@
+namespace oximiter
+
+test "local history remembers a moved book once and follows the shared position" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let path = "/recent.json"
+        assert shelf("/db", path)?.is_empty()
+        std.sys.write_text("/a.pdf", "first")?
+        std.sys.write_text("/b.pdf", "second")?
+        let a = document_id("/a.pdf")?
+        remember(path, "/a.pdf", a, 8)?
+        remember(path, "/b.pdf", document_id("/b.pdf")?, 2)?
+        assert shelf("/db", path)?[0].book.path == "/b.pdf"
+        save_position("/db/v1/$a", "page:6")?
+        assert mobile_request("/db", ["set-done", a.clone(), "true"])? == ""
+        assert document_id("/a.pdf")? == a
+        let rows = std.json.decode<Vec<ShelfItem>>(mobile_request("/db", ["shelf", path.clone(), "local"])?)?
+        assert !rows[0].done && rows[1].done && rows[1].page == 6 && rows[1].book.path == "/a.pdf"
+        std.sys.Fs.rename("/a.pdf", "/other name.pdf")?
+        let missing = shelf("/db", path)?
+        assert !missing[1].available && missing[0].available
+        assert missing[1].done && reading_report("/db")?.finished == 1
+        remember(path, "/other name.pdf", a, 8)?
+        let items = shelf("/db", path)?
+        assert items.len() == 2 && items[0].book.path == "/other name.pdf"
+        assert items[0].page == 6 && items[1].page == 1
+        assert items[0].done && !items[1].done
+        assert shelf("/different-db", path)?[0].page == 1
+        std.sys.write_text("/other name.pdf", "replacement")?
+        remember(path, "/other name.pdf", document_id("/other name.pdf")?, 3)?
+        let replaced = shelf("/db", path)?
+        assert replaced.len() == 2 && replaced[0].page == 1 && replaced[0].book.pages == 3
+        assert !replaced[0].done && reading_report("/db")?.finished == 1
+        assert mobile_request("/db", ["set-done", a.clone(), "false"])? == ""
+        assert reading_report("/db")?.finished == 0
+        assert load_state("/db/v1/$a")?.position == .Some("page:6")
+    }
+}
+
+test "PDF browser resolves folders and mixed-case names without storing a relative path" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/books/sub")?
+        std.sys.write_text("/books/One.PdF", "book")?
+        std.sys.write_text("/books/notes.txt", "not a PDF")?
+        let s = Library { items: [] }
+        assert visit_path(mut s, "/books", "~")?.is_none()
+        assert s.files.len() == 2 && s.files[0].name == "sub" && s.files[1].name == "One.PdF"
+        assert visit_path(mut s, "/books", "sub")?.is_none()
+        assert visit_path(mut s, "/books", "../One.PdF")? == .Some("/books/One.PdF")
+        assert library_path("/books", s.folder, "~/One.PdF")? == "/books/One.PdF"
+    }
+}
+
+test "shared shelves remap the books folder, omit private files and merge offline marks and progress" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/mac/books/sub")?
+        std.sys.Fs.make_dir_all("/phone/library/sub")?
+        let mac = "/mac/books/Oximiter"
+        let phone = "/phone/library/Oximiter"
+        let pdf = "/mac/books/sub/Book A.pdf"
+        let copy = "/phone/library/sub/Book A.pdf"
+        std.sys.write_text(pdf, "same bytes")?
+        std.sys.write_text(copy, "same bytes")?
+        std.sys.write_text("/private.pdf", "private")?
+        let id = document_id(pdf)?
+        remember("/mac/local", "/private.pdf", document_id("/private.pdf")?, 8, mac)?
+        remember("/mac/local", pdf, id, 30, mac)?
+        let _ = request(mac, ["position", pdf.clone(), "page:18"])?
+        let _ = request(mac, ["bookmark", pdf, "page:4", "Proof"])?
+        let _ = request("/phone/local", ["highlight", copy.clone(), "page:3", "page:3", "line"])?
+        let _ = mobile_request(phone, ["connect", "/phone/local", "/phone/history"])?
+        for file in std.sys.Fs.list("$mac/shelves")? {
+            let _ = std.sys.Fs.copy_file("$mac/shelves/${file.name}", "$phone/shelves/${file.name}")?
+        }
+        merge_records(mac, phone)?
+        let rows = shelf(phone, "/phone/history", true)?
+        assert rows.len() == 1 && rows[0].available && rows[0].book.path == copy && rows[0].page == 18
+        let state = load_state("$phone/v1/$id")?
+        assert state.highlights.len() == 1 && state.bookmarks.len() == 1
+        let _ = mobile_request(phone, ["document", "remove", id.clone(), state.bookmarks[0].record.clone()])?
+        let _ = mobile_request(phone, ["document", "position", id.clone(), "page:7"])?
+        merge_records(phone, mac)?
+        merge_records(mac, phone)?
+        let desktop = load_state("$mac/v1/$id")?
+        assert desktop.position == .Some("page:7") && desktop.bookmarks.is_empty() && desktop.highlights.len() == 1
+        assert load_state("$phone/v1/$id")?.bookmarks.is_empty()
+    }
+}
+
+test "shared paths stay inside the books folder" {
+    assert !portable_pdf("/private.pdf") && !portable_pdf("../private.pdf")
+    assert !portable_pdf("sub/../../private.pdf") && !portable_pdf("folder/.") && !portable_pdf("notes.txt")
+    assert portable_pdf("sub/Book.PDF")
+}
+
+test "a file provider alias resolves the same library without following an escaping link" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/private/books")?
+        std.sys.Fs.symlink("/private/books", "/books")?
+        std.sys.write_text("/private/books/a.pdf", "inside")?
+        let id = document_id("/private/books/a.pdf")?
+        remember("/first", "/private/books/a.pdf", id, 12, "/books/Oximiter")?
+        let rows = shelf("/books/Oximiter", "/second", true)?
+        assert rows.len() == 1 && rows[0].book.path == "/private/books/a.pdf"
+        std.sys.Fs.rename("/private/books/a.pdf", "/outside.pdf")?
+        std.sys.Fs.symlink("/outside.pdf", "/private/books/a.pdf")?
+        assert shelf("/books/Oximiter", "/second", true)?.is_empty()
+    }
+}

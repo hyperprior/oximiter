@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="cover" x1="0" y1="0" x2=".75" y2="1">
+      <stop stop-color="#217775"/><stop offset=".47" stop-color="#0b454d"/><stop offset="1" stop-color="#071c2c"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#66cbb6"/><stop offset="1" stop-color="#082635"/>
+    </linearGradient>
+    <linearGradient id="paper" x1=".12" y1=".18" x2=".83" y2="1">
+      <stop stop-color="#fffef7"/><stop offset=".48" stop-color="#fff7df"/><stop offset=".85" stop-color="#efe2bf"/><stop offset="1" stop-color="#c8be9b"/>
+    </linearGradient>
+    <linearGradient id="silk" x1=".15" y1="0" x2=".88" y2="1">
+      <stop stop-color="#ffdf70"/><stop offset=".55" stop-color="#ffb329"/><stop offset="1" stop-color="#fa7615"/>
+    </linearGradient>
+    <linearGradient id="fold" x1="0" y1="0" x2="1" y2=".26">
+      <stop stop-color="#993c13"/><stop offset="1" stop-color="#f08a11"/>
+    </linearGradient>
+    <path id="O" fill-rule="evenodd" d="M512 185a305 305 0 1 1 0 610 305 305 0 1 1 0-610ZM512 321a169 169 0 1 0 0 338 169 169 0 1 0 0-338Z"/>
+  </defs>
+  <rect x="100" y="107" width="824" height="824" rx="191" fill="#020b14" opacity=".19"/>
+  <rect x="100" y="100" width="824" height="824" rx="191" fill="url(#cover)" stroke="url(#edge)" stroke-width="5"/>
+  <g xmlns:xlink="http://www.w3.org/1999/xlink">
+    <use xlink:href="#O" y="63" fill="#001420" opacity=".6"/>
+    <use xlink:href="#O" y="47" fill="#63afa9"/>
+    <use xlink:href="#O" y="37" fill="#316c71"/>
+    <use xlink:href="#O" y="30" fill="#bbebd7"/>
+    <use xlink:href="#O" y="19" fill="#548582"/>
+    <use xlink:href="#O" y="12" fill="#ddf7e7"/>
+    <use xlink:href="#O" fill="url(#paper)"/>
+  </g>
+  <path d="M525 657q53-3 97-39l87 49v103q-67 54-184 64Z" fill="#081e26" opacity=".18"/>
+  <path d="M494 658c77 0 130-36 160-80l42 50-150 68c-16-2-36-17-52-38Z" fill="url(#fold)"/>
+  <path d="M544 693c0-30 18-47 48-62 33-17 48-33 62-53q42-40 42 9v268l-76-55-76 55Z" fill="url(#silk)"/>
+  <path d="M544 693c0-30 18-47 48-62 33-17 48-33 62-53q42-40 42 9-8-25-34 5c-33 44-96 50-118 101Z" fill="#fff5a7" opacity=".65"/>
+</svg>

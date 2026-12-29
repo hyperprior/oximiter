@@ -1,0 +1,30 @@
+namespace oximiter
+
+test "quick flips and time in a background reader do not count as reading" {
+    let a = Activity {}
+    assert !page_due(mut a, 5, 0)
+    assert !page_due(mut a, 6, 100000000)
+    assert !page_due(mut a, 6, 3000000000)
+    assert page_due(mut a, 6, 3100000000)
+    assert !page_due(mut a, 6, 7000000000)
+    assert !page_due(mut a, 7, 8000000000)
+    let s = Reader { page: 7, pages: 12 }
+    let blur = ui.engine.HostEvent { kind: ui.engine.EV_BLUR, mods: 0, a: 0, b: 0, t_ns: 9000000000 }
+    let _ = observe_event(mut a, s, blur, blur.t_ns)
+    assert !page_due(mut a, 7, 12000000000)
+    let _ = observe_event(mut a, s, ui.engine.HostEvent { kind: ui.engine.EV_FOCUS, ..blur }, 13000000000)
+    assert !page_due(mut a, 7, 13000000000)
+    assert page_due(mut a, 7, 16000000000)
+}
+
+test "hover previews fit above or below edge links without covering their click target" {
+    for area in [ui.Rect.new(158.0, 68.0, 386.0, 232.0), ui.Rect.new(16.0, 68.0, 1048.0, 722.0)] {
+        for x in [1.0f32, area.w - 1.0] {
+            for y in [1.0f32, area.h * 0.5, area.h - 1.0] {
+                let card = preview_rect(area, x + area.x, y + area.y)
+                assert card.x >= 0.0 && card.x + card.w <= area.w && card.y >= 0.0 && card.y + card.h <= area.h
+                assert card.h > PREVIEW_HEADER + PREVIEW_PAD && !card.contains(x, y)
+            }
+        }
+    }
+}

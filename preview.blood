@@ -1,0 +1,81 @@
+namespace oximiter
+
+@derive(Copy)
+priv struct LinkPreview {
+    hit: ui.Rect,
+    tile: Tile,
+    left: f32,
+    top: f32,
+}
+
+priv const PREVIEW_HEADER: f32 = 32.0
+priv const PREVIEW_PAD: f32 = 6.0
+
+// The hover is measured in window points; the card lives inside the paper
+// stack. Keep the pointer clear even when the link is near a window edge.
+priv fn preview_rect(area: ui.Rect, x: f32, y: f32) -> ui.Rect {
+    let width = (area.w - 24.0).min(660.0)
+    let left = (x - area.x - width * 0.5).clamp(12.0, area.w - width - 12.0)
+    let above = y - area.y - 16.0
+    let below = area.h - (y - area.y) - 16.0
+    let height = above.max(below).min(180.0)
+    let top = if height <= below { area.h - below } else { above - height }
+    ui.Rect.new(left, top, width, height)
+}
+
+// Delay both PDF annotation lookup and rasterization until the pointer
+// settles. A hover never runs the click path, including external URL actions.
+priv fn render_preview(s: Reader, doc: u64, scene: ui.Scene<Action>, mut window: ui.Window,
+    mut pixels: Vec<u8>, x: f32, y: f32) -> Option<LinkPreview> needs { Pdf, ui.WindowHost, MacRaster } {
+    let paper = ui.key("root").child("body").child("paper").child("canvas")
+    let area = scene.rect_of(paper)?
+    if !area.contains(x, y) { return .None }
+    let list = paper.child("document")
+    for sheet in s.sheets {
+        let .Some(rect) = scene.rect_of(list.index(sheet.tile.page - 1).child("sheet")) else { continue }
+        if !rect.contains(x, y) { continue }
+        let p = page_point(sheet, x - rect.x, y - rect.y)
+        let info = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let no_url: Vec<u8> = []
+        let result = Pdf.link(doc, p.page.to_u32(), p.x, p.y, mut info, mut no_url)
+        if result <= 0 || result.to_u64() > s.pages { return .None }
+        let hit = ui.Rect.new(rect.x + info[2] * sheet.full.w - sheet.x, rect.y + info[3] * sheet.full.h - sheet.y,
+            info[4] * sheet.full.w, info[5] * sheet.full.h)
+        let page = result.to_u64()
+        let bounds = page_size(doc, page) catch { Problem { .. } => { return .None } }
+        let card = preview_rect(area, x, y)
+        let width = card.w - 2.0 * PREVIEW_PAD
+        let scale = width / bounds.w
+        let full = bounds.h * scale
+        let height = full.min(card.h - PREVIEW_HEADER - PREVIEW_PAD)
+        if width <= 0.0 || height <= 0.0 { return .None }
+        let offset = (info[1] * full - 12.0).clamp(0.0, full - height)
+        let size = ui.Size { w: width, h: height }
+        let tile = paint(doc, mut window, mut pixels, ui.ImageId.none(), page, size, scale, 0.0, offset, sheet.density) catch {
+            Problem { .. } => { return .None },
+        }
+        return .Some(LinkPreview { hit, tile, left: card.x, top: card.y })
+    }
+    .None
+}
+
+priv fn preview_card(preview: LinkPreview, mut v: ui.View<Action>) {
+    let floating = v.style(ui.Style { overlay: true, blocks_input: false })
+    let panel = v.style(ui.Style { radius: 7.0, bg: .Some(ui.Color.srgb(39, 42, 45, 1.0)),
+        border_w: 1.0, border: .Some(ui.Color.srgb(122, 111, 91, 1.0)) })
+    let title = v.style(ui.Style { color: .Some(ui.Color.srgb(249, 198, 125, 1.0)), font: ui.Font { face: ui.FACE_SEMIBOLD } })
+    let hint = v.style(ui.Style { color: .Some(ui.Color.srgb(197, 201, 204, 1.0)), font: ui.Font { size_pt: 12.0 } })
+    let position = ui.Insets { left: preview.left, top: preview.top }
+    let pad = ui.Insets { left: PREVIEW_PAD, right: PREVIEW_PAD, bottom: PREVIEW_PAD }
+    let tile = preview.tile
+    v.col("float", ui.Box { style: floating, h: .Fill, pad: position }) { mut v =>
+        v.col("preview", ui.Box { w: .Fixed { pt: tile.size.w + 2.0 * PREVIEW_PAD }, pad, style: panel }) { mut v =>
+            v.row("header", ui.Box { h: .Fixed { pt: PREVIEW_HEADER }, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+                v.label_styled("Page ${tile.page}", title)
+                v.space()
+                v.label_styled("Click link to open", hint)
+            }
+            v.image("note", tile.size, tile.image)
+        }
+    }
+}

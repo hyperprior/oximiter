@@ -1,0 +1,70 @@
+namespace oximiter
+
+test "multiline notes survive desktop and phone edits without changing the highlight" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("/book.pdf", "book")?
+        let id = document_id("/book.pdf")?
+        let dir = "/db/v1/$id"
+        let mark = Highlight { start: "2:4", end: "2:9", quote: "lemma" }
+        let record = save_highlight(dir, mark)?
+        let original = request("/db", ["show", "/book.pdf"])?
+        let text = "  Vérifier λ ≤ 3\n第二段: \"proof\"  "
+        let _ = request("/db", ["note", "/book.pdf", record.clone(), text.clone()])?
+        let json = mobile_request("/db", ["document", "show", id.clone()])?
+        let state = std.json.decode<ReadingState>(json)?
+        assert state.highlights[0].note == text && state.highlights[0].record == record
+        assert save_highlight(dir, state.highlights[0])? == record
+        let _ = mobile_request("/db", ["document", "note", id.clone(), record.clone(), "Dictée\nà revoir"])?
+        assert load_state(dir)?.highlights[0].note == "Dictée\nà revoir"
+        let _ = mobile_request("/db", ["document", "note", id, record, ""])?
+        assert request("/db", ["show", "/book.pdf"])? == original
+    }
+}
+
+test "offline note edits converge per highlight and clearing beats earlier synced text" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("/book.pdf", "shared book")?
+        let id = document_id("/book.pdf")?
+        let a = "/a/v1/$id"
+        let b = "/b/v1/$id"
+        let first = save_highlight(a, Highlight { start: "1:2", end: "1:8", quote: "first" })?
+        let second = save_highlight(a, Highlight { start: "2:2", end: "2:8", quote: "second" })?
+        merge_records("/a", "/b")?
+        save_note(a, first, "left")?
+        save_note(b, first, "right")?
+        save_note(b, second, "independent")?
+        merge_records("/b", "/a")?
+        merge_records("/a", "/b")?
+        let left = load_state(a)?
+        let right = load_state(b)?
+        for mark in left.highlights {
+            if mark.record == first { assert mark.note == "left" || mark.note == "right" }
+            else { assert mark.note == "independent" }
+            assert right.highlights.any({ other => other.record == mark.record && other.note == mark.note })
+        }
+        save_note(a, first, "resolved")?
+        merge_records("/a", "/b")?
+        assert load_state(b)?.highlights.any({ mark => mark.record == first && mark.note == "resolved" })
+        let _ = request("/b", ["note", "/book.pdf", first.clone(), ""])?
+        merge_records("/a", "/b")?
+        merge_records("/b", "/a")?
+        let cleared = load_state(a)?
+        assert cleared.highlights.any({ mark => mark.record == first && mark.note.is_empty() })
+        assert cleared.highlights.any({ mark => mark.record == second && mark.note == "independent" })
+    }
+}
+
+test "a note must target an intact live highlight in this book" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("/book.pdf", "book")?
+        let dir = "/db/v1/${document_id("/book.pdf")?}"
+        let bookmark = save_bookmark(dir, Bookmark { location: "page:1", label: "chapter" })?
+        let other = save_highlight("/elsewhere", Highlight { start: "1:1", end: "1:2", quote: "x" })?
+        let broken = save_highlight(dir, Highlight { start: "2:1", end: "2:2", quote: "y" })?
+        std.sys.write_text("$dir/$broken", "{}")?
+        for record in [bookmark, other, broken, "highlight-../../outside.json", ""] {
+            let bad: Option<str> = try request("/db", ["note", "/book.pdf", record.clone(), "private"])
+            assert bad.is_none()
+        }
+    }
+}

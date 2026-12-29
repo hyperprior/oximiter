@@ -1,0 +1,29 @@
+namespace oximiter
+
+// note-<highlight filename>-<revision>-<digest>.json. The entire filename
+// identifies a generation, so removing and re-adding a mark leaves its note behind.
+// Index names once; load only the winning text for each live highlight.
+priv fn index_note(mut notes: Map<str, Latest>, name: str) fails { Problem } {
+    let digest = name.rfind("-") ?? 0
+    let separator = name[..digest].rfind("-") ?? 0
+    if separator <= 5 { return }
+    let record = name[5..separator]
+    let revision = record_revision(name, name[separator + 1..digest])?
+    let i = notes.index_of_str(record) ?? notes.put(record.clone(), Latest {})
+    notes.with_value_mut(i, { mut best => consider_latest(mut best, name, revision) })
+}
+
+priv fn save_note(dir: str, record: str, text: str)
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    if !record.starts_with("highlight-") || !record.ends_with(".json") || !std.sys.Fs.exists(dir)? {
+        fail Problem { message: "unknown highlight record" }
+    }
+    let entries = std.sys.Fs.list(dir)?
+    if !entries.any({ entry => entry.kind == .File && entry.name == record }) || mark_removed(dir, record)? {
+        fail Problem { message: "unknown highlight record" }
+    }
+    let _ = read_record<Highlight>(dir, record)?
+    let key = "note-$record"
+    let last = latest_record(entries, "$key-")?
+    save_revision(dir, key, text, last.revision)?
+}

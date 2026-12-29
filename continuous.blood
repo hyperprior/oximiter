@@ -1,0 +1,140 @@
+namespace oximiter
+
+priv const PAGE_GAP: f32 = 14.0
+
+@derive(Copy)
+priv struct PageLayout { full: ui.Size, scale: f32 }
+
+// x/y are the image's origin in scaled page points. top is its position in
+// the viewport, including any cached pixels clipped above the visible area.
+@derive(Copy)
+priv struct Sheet {
+    tile: Tile,
+    full: ui.Size,
+    x: f32,
+    y: f32,
+    top: f32 = 0.0,
+    density: f32 = 1.0,
+}
+
+priv fn page_layout(s: Reader, bounds: ui.Size) -> PageLayout {
+    let scale = match s.mode {
+        .Page => (s.area.w / bounds.w).min(s.area.h / bounds.h),
+        .Width => s.area.w / bounds.w,
+        .Manual => s.scale,
+    }
+    PageLayout { full: ui.Size { w: bounds.w * scale, h: bounds.h * scale }, scale }
+}
+
+// The page at the viewport center owns the page counter, bookmarks and resume.
+// The signed offset carries all excess motion across variable-sized pages.
+priv fn scroll_anchor(mut s: Reader, doc: u64, viewport: ui.Size) -> PageLayout needs { Pdf } fails { Problem } {
+    let layout = fit_viewport(mut s, viewport, page_size(doc, s.page)?)
+    let middle = s.area.h * 0.5
+    while s.page < s.pages && s.y + middle > layout.full.h + PAGE_GAP * 0.5 {
+        s.y -= layout.full.h + PAGE_GAP
+        s.page += 1
+        layout = fit_viewport(mut s, viewport, page_size(doc, s.page)?)
+    }
+    while s.page > 1 && s.y + middle < -PAGE_GAP * 0.5 {
+        s.page -= 1
+        let bounds = page_size(doc, s.page)?
+        s.y += page_layout(s, bounds).full.h + PAGE_GAP
+        layout = fit_viewport(mut s, viewport, bounds)
+    }
+    layout
+}
+
+// Keep complete pages when they fit. For tall zoomed pages, render a bounded
+// strip with a little overscan so a small scroll only moves the existing image.
+priv fn show_sheet(doc: u64, mut window: ui.Window, mut pixels: Vec<u8>, mut s: Reader,
+    slot: u64, n: u64, layout: PageLayout, top: f32, density: f32)
+    needs { Pdf, ui.WindowHost, MacRaster } fails { Problem } {
+    let full = layout.full
+    let width = full.w.min(s.area.w)
+    let x = s.x.min(full.w - width)
+    let start = (0.0 - top).max(0.0)
+    let end = (s.area.h - top).min(full.h)
+    let image = ui.ImageId.none()
+    for i in slot..s.sheets.len() {
+        if s.sheets[i].tile.page != n { continue }
+        s.sheets.swap(slot, i)
+        let old = s.sheets[slot]
+        if old.full == full && old.density == density && old.x == x && old.tile.size.w == width &&
+            old.y <= start && old.y + old.tile.size.h >= end {
+            s.sheets[slot].top = top + old.y
+            return
+        }
+        image = old.tile.image
+        break
+    }
+    let pad = s.area.h * 0.25
+    let y = if full.h <= s.area.h { 0.0 } else { (start - pad).max(0.0) }
+    let bottom = if full.h <= s.area.h { full.h } else { (end + pad).min(full.h) }
+    let size = ui.Size { w: width, h: bottom - y }
+    let tile = paint(doc, mut window, mut pixels, image, n, size, layout.scale, x, y, density)?
+    let sheet = Sheet { tile, full, x, y, top: top + y, density }
+    if image.is_none() {
+        s.sheets.push(sheet)
+        s.sheets.swap(slot, s.sheets.len() - 1)
+    } else { s.sheets[slot] = sheet }
+}
+
+priv fn update_images(doc: u64, mut window: ui.Window, mut pixels: Vec<u8>, mut s: Reader, viewport: ui.Size)
+    needs { Pdf, ui.WindowHost, MacRaster } fails { Problem } {
+    let resized = s.viewport != viewport
+    let turn = std.os.target() == .MacOs && s.mode == .Page && s.align_page &&
+        !resized && s.page != s.rendered && s.sheets.len() == 1
+    let active = scroll_anchor(mut s, doc, viewport)?
+    if resized || s.page != s.rendered { reveal_page(mut s) }
+    let density = (window.pixel_size().w.to_f32() / viewport.w.max(1.0)).clamp(1.0, 3.0)
+    // Return a reverse turn to the usual sheet lookup, including its crop
+    // and density checks. Only the raster is reused, never the page's marks.
+    if s.previous_sheet is .Some(old) {
+        if turn && old.tile.page == s.page { s.sheets.push(old) }
+        else { release_image(mut window, old.tile.image) }
+        s.previous_sheet = .None
+    }
+    let n = s.page
+    let top = 0.0 - s.y
+    let layout = active
+    while n > 1 && top > PAGE_GAP {
+        n -= 1
+        layout = page_layout(s, page_size(doc, n)?)
+        top -= layout.full.h + PAGE_GAP
+    }
+    let used: u64 = 0
+    loop {
+        show_sheet(doc, mut window, mut pixels, mut s, used, n, layout, top, density)?
+        used += 1
+        top += layout.full.h + PAGE_GAP
+        if n == s.pages || top >= s.area.h { break }
+        n += 1
+        layout = if n == s.page { active } else { page_layout(s, page_size(doc, n)?) }
+    }
+    // A fit-page swap leaves the outgoing sheet at the end. Keep at most
+    // one normal-sized image, not a second viewport on large displays.
+    if turn && used == 1 && s.sheets.len() == 2 {
+        let old = s.sheets[1]
+        if old.tile.size.w * old.tile.size.h * old.density * old.density <= 2097152.0 {
+            s.previous_sheet = .Some(old)
+            s.sheets.truncate(1)
+        }
+    }
+    for i in used..s.sheets.len() { release_image(mut window, s.sheets[i].tile.image) }
+    if resized && pixels.len() > 4194304 {
+        let largest = 0.0f32
+        for i in 0..used {
+            let size = s.sheets[i].tile.size
+            largest = largest.max(size.w * size.h * density * density * 4.0)
+        }
+        if pixels.len().to_f32() > largest * 2.0 { pixels = [] }
+    }
+    s.sheets.truncate(used)
+    if s.selection is .Some(mark) {
+        let page = location_page(mark.start)
+        if page < s.sheets[0].tile.page || page > n { s.selection = .None }
+    }
+    s.rendered = s.page
+    s.dirty = false
+}

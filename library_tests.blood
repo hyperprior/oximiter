@@ -1,0 +1,29 @@
+namespace oximiter
+
+test "the first shortcut follows the visible filter and marking done never opens a book" {
+    let finished = Recent { path: "/done.pdf", id: "done-id", pages: 40 }
+    let started = Recent { path: "/reading.pdf", id: "reading-id", pages: 12 }
+    let s = Library { items: [
+        ShelfItem { book: finished, page: 17, available: true, done: true },
+        ShelfItem { book: started, page: 3, available: true, done: false },
+    ] }
+    filter_books(mut s, .Reading)
+    let scene = ui.Scene.new<LibraryAction>(720.0, 560.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_library)
+    scene.input_with(mut s, .Key { key: .Char { ch: '1' } }, draw_library, library_input)
+    assert s.pending == .Some("/reading.pdf")
+    s.pending = .None
+    let body = ui.key("library").child("body")
+    let completion = body.child("books").child("reading-id").child("completion")
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_library)
+    scene.input_with(mut s, .Activate { id: completion }, draw_library, library_input)
+    assert s.changing == .Some(1) && s.pending.is_none()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_library)
+    scene.input_with(mut s, .Activate { id: body.child("filters").child("Done") }, draw_library, library_input)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_library)
+    scene.input_with(mut s, .Key { key: .Enter }, draw_library, library_input)
+    assert s.pending == .Some("/done.pdf")
+    filter_books(mut s, .All)
+    assert s.visible.len() == 2 && s.items[s.visible[1]].page == 3
+}

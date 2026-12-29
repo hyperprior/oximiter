@@ -1,0 +1,66 @@
+namespace oximiter
+
+// Monotonic time determines whether the page was visible long enough. The
+// shared store uses local calendar time only once, when recording the read.
+@derive(Copy)
+priv struct Activity {
+    active: bool = true,
+    page: u64 = 0,
+    read_at: u64 = 0,
+    preview_at: u64 = 0,
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+}
+
+priv fn page_due(mut a: Activity, page: u64, now: u64) -> bool {
+    if !a.active || page == 0 {
+        a.page = 0
+        a.read_at = 0
+    } else if a.page != page {
+        a.page = page
+        a.read_at = now + 3000000000
+    } else if a.read_at != 0 && now >= a.read_at {
+        a.read_at = 0
+        return true
+    }
+    false
+}
+
+priv fn activity_wait(a: Activity, now: u64, wait_ms: u64) -> u64 {
+    let wait = wait_ms
+    for deadline in [a.read_at, a.preview_at] {
+        if deadline != 0 { wait = std.num.min(wait, (deadline.saturating_sub(now) + 999999) / 1000000) }
+    }
+    wait
+}
+
+priv fn dismiss_preview(mut s: Reader, mut window: ui.Window, mut scene: ui.Scene<Action>)
+    needs { ui.WindowHost, MacRaster } {
+    if s.preview is .Some(card) {
+        release_image(mut window, card.tile.image)
+        s.preview = .None
+        scene.invalidate()
+    }
+}
+
+// Observe native activity without dispatching a state-changing
+// draw for every mouse sample. The normal Blood routes still own all input.
+priv fn observe_event(mut a: Activity, s: Reader, ev: ui.engine.HostEvent, now: u64) -> bool {
+    if ev.kind == ui.engine.EV_FOCUS { a.active = true; return false }
+    if ev.kind == ui.engine.EV_BLUR {
+        a.active = false
+        a.page = 0
+        a.read_at = 0
+    } else if ev.kind == ui.engine.EV_MOVE {
+        let .Some(.Move { x, y }) = ev.input(0.0, 0.0) else { return false }
+        if s.preview is .Some(card) && card.hit.contains(x, y) { return false }
+        a.x = x
+        a.y = y
+        a.preview_at = if a.active && s.drag.is_none() && s.thumb_grab.is_none() && !s.help && !s.naming &&
+            !s.deleting && s.web.is_empty() { now + 230000000 } else { 0 }
+        return true
+    } else if ev.kind != ui.engine.EV_DOWN && ev.kind != ui.engine.EV_UP && ev.kind != ui.engine.EV_SCROLL &&
+        ev.kind != ui.engine.EV_KEY && ev.kind != ui.engine.EV_TEXT && ev.kind != ui.engine.EV_RESIZE { return false }
+    a.preview_at = 0
+    true
+}

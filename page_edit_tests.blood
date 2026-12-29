@@ -1,0 +1,82 @@
+namespace oximiter
+
+test "cutting pages preserves the original and remaps live marks once per edition" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("/old.pdf", "original")?
+        std.sys.write_text("/new.pdf", "edited")?
+        let old = document_id("/old.pdf")?
+        let new_id = document_id("/new.pdf")?
+        let src = "/db/v1/$old"
+        let dest = "/db/v1/$new_id"
+        save_position(src, "page:7")?
+        let _ = save_bookmark(src, Bookmark { location: "page:2", label: "removed" })?
+        let _ = save_bookmark(src, Bookmark { location: "page:7", label: "Page 7" })?
+        let hidden = save_bookmark(src, Bookmark { location: "page:8", label: "hidden" })?
+        remove_mark(src, hidden)?
+        let ink = MarkRect { x: 0.12, y: 0.3, w: 0.5, h: 0.03 }
+        let kept = save_highlight(src, Highlight { start: "5:6", end: "5:8", quote: "a note", rects: [ink] })?
+        let cut = save_highlight(src, Highlight { start: "page:3", end: "page:3", quote: "gone" })?
+        save_note(src, kept, "older")?
+        save_note(src, kept, "review this")?
+        save_note(src, cut, "removed with page")?
+        let _ = mobile_request("/db", ["remap", old.clone(), new_id.clone(), "8", "2", "4", "7"])?
+        let copy = load_state(dest)?
+        assert copy.position == .Some("page:4")
+        assert copy.bookmarks.len() == 1 && copy.bookmarks[0].location == "page:4" && copy.bookmarks[0].label == "Page 4"
+        assert copy.highlights.len() == 1 && copy.highlights[0].start == "2:6" && copy.highlights[0].end == "2:8"
+        assert copy.highlights[0].rects[0] == ink && copy.highlights[0].quote == "a note"
+        assert copy.highlights[0].record != kept && copy.highlights[0].note == "review this"
+        save_note(dest, copy.highlights[0].record, "edited copy only")?
+        remove_mark(dest, copy.highlights[0].record)?
+        save_position(dest, "page:1")?
+        remap_reading("/db", old, new_id, 8, PageCut { first: 2, last: 4 }, 7)?
+        let reloaded = load_state(dest)?
+        assert reloaded.position == .Some("page:1") && reloaded.highlights.is_empty()
+        let original = load_state(src)?
+        assert original.position == .Some("page:7") && original.bookmarks.len() == 2 && original.highlights.len() == 2
+        assert original.highlights.any({ mark => mark.record == kept && mark.note == "review this" })
+        assert original.highlights.any({ mark => mark.record == cut && mark.note == "removed with page" })
+    }
+}
+
+test "deleting the current page resumes on the next survivor or the new last page" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("/a", "source")?
+        std.sys.write_text("/b", "middle")?
+        std.sys.write_text("/c", "tail")?
+        let old = document_id("/a")?
+        let middle = document_id("/b")?
+        let tail = document_id("/c")?
+        remap_reading("/db", old, middle, 10, PageCut { first: 3, last: 6 }, 5)?
+        remap_reading("/db", old, tail, 10, PageCut { first: 7, last: 10 }, 10)?
+        assert load_state("/db/v1/$middle")?.position == .Some("page:3")
+        assert load_state("/db/v1/$tail")?.position == .Some("page:6")
+        assert parse_cut("3 - 7", 10) == .Some(PageCut { first: 3, last: 7 })
+        assert parse_cut("7", 10) == .Some(PageCut { first: 7, last: 7 })
+        for invalid in ["0", "", "2-", "3-2", "7-11", "1-10", "3-4-5"] { assert parse_cut(invalid, 10).is_none() }
+    }
+}
+
+test "a link click is not a drag and Back restores the zoomed reading position" {
+    let s = Reader { page: 41, pages: 3000, mode: .Manual, scale: 2.0, x: 23.0, y: 311.0 }
+    let sheet = Sheet { tile: Tile { page: 41 }, full: ui.Size { w: 800.0, h: 1100.0 }, x: s.x, y: s.y }
+    s.sheets.push(sheet)
+    let p = page_point(sheet, 80.0, 22.0)
+    s.drag = .Some(p)
+    pointer_motion(mut s, p, true)
+    assert s.jobs.len() == 1 && s.jobs[0] is .Link(_)
+    s.jobs.clear()
+    s.drag = .Some(p)
+    pointer_motion(mut s, page_point(sheet, 95.0, 22.0), false)
+    pointer_motion(mut s, p, true)
+    assert s.jobs.len() == 1 && s.jobs[0] is .Select(_, _, _)
+    follow_destination(mut s, 2744, 0.1, 0.2)
+    assert s.page == 2744 && s.focus_rect.is_some()
+    s.mode = .Page
+    s.scale = 0.8
+    let scene = ui.Scene.new<Action>(900.0, 700.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Key { key: .Backspace }, draw, handle)
+    assert s.page == 41 && s.mode == .Manual && s.scale == 2.0 && s.x == 23.0 && s.y == 311.0 && !s.align_page
+}

@@ -1,0 +1,87 @@
+namespace oximiter
+
+// Paths belong to this machine. Only the document ID links to the shared
+// database; never copy a page number into the local history.
+@derive(std.Json)
+priv struct Recent {
+    path: str,
+    id: str,
+    pages: u64,
+    opened: u64 = 0,
+}
+
+priv const RECENT_LIMIT: u64 = 24
+
+priv fn read_recent(history: str) -> Vec<Recent> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if !std.sys.Fs.exists(history)? { return [] }
+    let raw = std.sys.Fs.read(history)?
+    let books = std.json.decode_bytes<Vec<Recent>>(raw) catch {
+        std.json.Bad { .. } => fail Problem { message: "Invalid history: $history" },
+    }
+    // Older histories stored only the order. Keep that order on first sync.
+    for i in 0..books.len() {
+        if books[i].opened == 0 { books[i].opened = books.len() - i }
+        let book = books[i]
+        if !book.path.starts_with("/") || book.pages == 0 || !valid_id(book.id) {
+            fail Problem { message: "Invalid history: $history" }
+        }
+    }
+    move books
+}
+
+priv fn remember(history: str, path: str, id: str, pages: u64, shared_root: str = "")
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let absolute = std.path.resolve(path)?
+    // Several independent reader windows can update the same history.
+    let lock = std.sys.Fs.lock_path(history)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let previous = read_recent(history)?
+    let last = if previous.is_empty() { 0u64 } else { previous[0].opened }
+    let opened = std.num.max(std.num.max(std.sys.Clock.wall().ns, 0).to_u64(), last + 1)
+    let books: Vec<Recent> = [Recent { path: absolute, id: id.clone(), pages, opened }]
+    for book in move previous {
+        if book.path == books[0].path || book.id == id { continue }
+        books.push(move book)
+        if books.len() == RECENT_LIMIT { break }
+    }
+    std.sys.write_text(history, std.json.encode(books))?
+    if !shared_root.is_empty() { publish_books(shared_root, history, books)? }
+}
+
+@derive(std.Json)
+priv struct ShelfItem {
+    book: Recent,
+    page: u64,
+    available: bool,
+    done: bool,
+}
+
+priv fn recent_page(root: str, book: Recent) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let dir = std.path.join(root, "v1/${book.id}")
+    if !std.sys.Fs.exists(dir)? { return 1 }
+    let latest = latest_position(std.sys.Fs.list(dir)?)?
+    if latest.revision == 0 { return 1 }
+    std.num.clamp(location_page(read_record<str>(dir, latest.name)?), 1, book.pages)
+}
+
+priv fn shelf(root: str, history: str, shared: bool = false) -> Vec<ShelfItem> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let books = read_recent(history)?
+    if shared { shared_books(root, mut books)? }
+    let items: Vec<ShelfItem> = Vec.with_capacity(std.num.min(books.len(), RECENT_LIMIT))
+    let completions = "$root/completions"
+    let has_completions = !books.is_empty() && (marker_dir(completions) ?? false)
+    for book in move books {
+        if items.any({ item => item.book.id == book.id || item.book.path == book.path }) { continue }
+        let available = std.sys.Fs.exists(book.path) ?? false
+        // A broken or partially synced record must not hide the rest of the shelf.
+        let page = recent_page(root, book) ?? 0
+        let done = false
+        if has_completions {
+            let dir = "$completions/${book.id}"
+            if marker_dir(dir) ?? false { done = (latest_completion(dir) ?? Completion {}).done }
+        }
+        items.push(ShelfItem { book: move book, page, available, done })
+        if items.len() == RECENT_LIMIT { break }
+    }
+    move items
+}

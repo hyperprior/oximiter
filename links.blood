@@ -1,0 +1,75 @@
+namespace oximiter
+
+@derive(Copy)
+priv struct ReturnPoint { page: u64, x: f32, y: f32, scale: f32, mode: Fit }
+
+priv fn follow_destination(mut s: Reader, page: u64, x: f32, y: f32) {
+    if s.returns.len() == 64 { let _ = s.returns.remove(0) ?? s.returns[0] }
+    s.returns.push(ReturnPoint { page: s.page, x: s.x, y: s.y, scale: s.scale, mode: s.mode })
+    s.search = Search {}
+    go(mut s, page)
+    s.focus_rect = .Some(MarkRect { x, y, w: 0.0, h: 0.0 })
+}
+
+priv fn link_back(mut s: Reader) {
+    let target = s.returns.pop() catch { std.NotFound {} => { return } }
+    go(mut s, target.page)
+    s.mode = target.mode
+    s.scale = target.scale
+    s.x = target.x
+    s.y = target.y
+    s.align_page = false
+}
+
+// Use the same page-normalized geometry as draw_mark, not the bounding
+// box of the entire selection: whitespace between lines is not ink.
+priv fn highlight_at(marks: Vec<Highlight>, point: Point) -> Option<str> {
+    let unannotated: Option<u64> = .None
+    for i in 0..marks.len() {
+        let mark = marks[i]
+        if location_page(mark.start) != point.page { continue }
+        for r in mark.rects {
+            if point.x >= r.x && point.x < r.x + r.w && point.y >= r.y && point.y < r.y + r.h {
+                if !mark.note.is_empty() { return .Some(mark.record.clone()) }
+                unannotated = .Some(i)
+                break
+            }
+        }
+    }
+    if unannotated is .Some(i) { .Some(marks[i].record.clone()) } else { .None }
+}
+
+priv fn pointer_motion(mut s: Reader, p: Point, released: bool) {
+    let .Some(start) = s.drag else { return }
+    if !s.dragged {
+        for sheet in s.sheets {
+            if sheet.tile.page != start.page { continue }
+            let dx = (p.x - start.x) * sheet.full.w
+            let dy = (p.y - start.y) * sheet.full.h
+            if p.page != start.page || dx * dx + dy * dy >= 9.0 { s.dragged = true }
+            break
+        }
+    }
+    if s.dragged { queue_selection(mut s, p) }
+    else if released && p.page == start.page {
+        if move highlight_at(s.state.highlights, start) is .Some(record) { s.jobs.push(.EditNote(move record)) }
+        else { s.jobs.push(.Link(start)) }
+    }
+    if released { s.drag = .None }
+}
+
+priv fn activate_link(mut s: Reader, doc: u64, p: Point) needs { Pdf } {
+    let point = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let url: Vec<u8> = Vec.filled(4096, 0)
+    let result = Pdf.link(doc, p.page.to_u32(), p.x, p.y, mut point, mut url)
+    if result == 0 { return }
+    if result == -2 {
+        let length = 0u64
+        while length < url.len() && url[length] != 0 { length += 1 }
+        url.truncate(length)
+        s.web = std.text.from_utf8(url) ?? ""
+        s.search = Search {}
+    } else if result > 0 && result.to_u64() <= s.pages {
+        follow_destination(mut s, result.to_u64(), point[0], point[1])
+    } else { s.status = "Link unavailable" }
+}
