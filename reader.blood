@@ -20,7 +20,7 @@ priv extern service Pdf {
     fn web(url: [u8]) -> i32 = "ox_pdf_web";
     fn delete_pages(doc: u64, source: i32, output: i32, first: u32, last: u32) -> i32 = "ox_pdf_delete";
     fn render(doc: u64, spec: RasterSpec, mut rgba: [u8]) -> i32 = "ox_pdf_render";
-    fn index(fd: i32, length: u64, pages: u32, path: [u8]) -> u64 = "ox_pdf_index";
+    fn index(fd: i32, length: u64, pages: u32, start: u32, path: [u8]) -> u64 = "ox_pdf_index";
     fn index_close(cache: u64) = "ox_pdf_index_close";
     fn indexed(cache: u64, doc: u64, first: u32, query: [u8], @ptr mut hits: [u64], pages: u64) -> i32 = "ox_pdf_indexed";
     fn find(doc: u64, page: u32, query: [u8], mut boxes: [f32]) -> u64 = "ox_pdf_find";
@@ -243,6 +243,7 @@ priv fn open_reader(root: str, local: LocalFiles, path: str, mut window: ui.Wind
     let state = load_state(dir)?
     let initial = std.num.clamp(location_page(state.position ?? ""), 1, pages)
     let s = Reader { page: initial, pages, state }
+    let indexing = false
     defer Pdf.index_close(s.cache)
     let title = std.path.file_name(path) ?? "Document"
     let _ = window.set_title("$title — Oximiter")
@@ -260,6 +261,17 @@ priv fn open_reader(root: str, local: LocalFiles, path: str, mut window: ui.Wind
     let plan: Vec<RasterSpec> = []
     let activity = Activity {}
     loop {
+        // Don't extract a whole book in the background just to read a page.
+        // Start while the user types; keep completed batches across searches.
+        if s.search.open != indexing {
+            indexing = s.search.open
+            if indexing {
+                s.cache = start_index(local.cache, id, file.borrow().raw_fd(), stat.len, pages, s.page)
+            } else {
+                Pdf.index_close(s.cache)
+                s.cache = 0
+            }
+        }
         if s.search.open && update_search(mut s, doc) { scene.invalidate() }
         if !s.jobs.is_empty() {
             process_jobs(mut s, doc, dir, window)
@@ -316,9 +328,6 @@ priv fn open_reader(root: str, local: LocalFiles, path: str, mut window: ui.Wind
             if turning || resized { predict_turn(s, doc, previous > s.page, mut plan) }
             MacRaster.prefetch(doc, plan.view_of())
         }
-        if previous == 0 {
-            s.cache = start_index(local.cache, id, file.borrow().raw_fd(), stat.len, pages)
-        }
         if page_due(mut activity, if s.help { 0 } else { s.rendered }, std.sys.Clock.now()) {
             record_read(root, id, s.rendered) catch {
                 std.sys.IoError { .. } | Problem { .. } => { s.status = "Could not save reading stats"; scene.invalidate() },
@@ -329,7 +338,7 @@ priv fn open_reader(root: str, local: LocalFiles, path: str, mut window: ui.Wind
             saved = s.page
         }
         let wait_ms: u64 = if scanning(s.search, pages) {
-            if s.search.ready_at > std.sys.Clock.now() { 5 } else { 0 }
+            (s.search.ready_at.saturating_sub(std.sys.Clock.now()) + 999999) / 1000000
         } else if saved != s.page { 50 } else { 1000 }
         // Sync providers deliver immutable records via directory changes. Do
         // not move the viewport while the reader has unsaved input or edits.

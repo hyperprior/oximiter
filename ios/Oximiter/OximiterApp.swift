@@ -431,13 +431,13 @@ private struct ReaderView: View {
         let visible = scenePhase == .active && !covered && !book.saving && !showingNotes && !searching
             && tappedHighlight == nil && !addingBookmark && !jumping && !deleting && confirmedPages == nil
         let readingPage = visible ? book.page : nil
-        DocumentView(canvas: book.canvas)
-            .ignoresSafeArea(.container, edges: UIDevice.current.userInterfaceIdiom == .phone ? .vertical : [])
+        VStack(spacing: 0) {
+            if searching { FindInPDF(book: book) { searching = false } }
+            DocumentView(canvas: book.canvas)
+                .ignoresSafeArea(.container, edges: !searching && UIDevice.current.userInterfaceIdiom == .phone ? .vertical : [])
+        }
             .statusBarHidden(!controlsVisible)
             .toolbar(controlsVisible && !searching ? .visible : .hidden, for: .navigationBar, .bottomBar)
-            .overlay(alignment: .top) {
-                if searching { FindInPDF(book: book) { searching = false } }
-            }
             .onReceive(book.canvas.pageTap) { mark in
                 if let mark { tappedHighlight = mark }
                 else if !searching && UIDevice.current.userInterfaceIdiom == .phone { controlsVisible.toggle() }

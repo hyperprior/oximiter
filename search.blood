@@ -1,12 +1,12 @@
 namespace oximiter
 
-priv fn start_index(dir: str, id: str, fd: i32, length: u64, pages: u64) -> u64 needs { std.sys.Fs, Pdf } {
+priv fn start_index(dir: str, id: str, fd: i32, length: u64, pages: u64, start: u64) -> u64 needs { std.sys.Fs, Pdf } {
     std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => { return 0 } }
     let path = "$dir/$id-v1.sqlite3"
     let bytes = std.bytes.Bytes.with_capacity(path.len() + 1)
     bytes.push_str(path)
     bytes.push_byte(0)
-    Pdf.index(fd, length, pages.to_u32(), bytes.view_of())
+    Pdf.index(fd, length, pages.to_u32(), start.to_u32(), bytes.view_of())
 }
 
 // Index counts, not every hit's geometry. Scan from the current page to

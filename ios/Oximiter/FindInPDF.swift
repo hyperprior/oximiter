@@ -3,12 +3,13 @@ import SwiftUI
 
 // PDFKit ranges are UTF-16 offsets. Count without keeping PDFSelections (and
 // their pages) alive; resolve only the active hit in the displayed document.
-private func matches(on page: PDFPage, term: String, visit: (NSRange) -> Bool) {
-    guard let text = page.string as NSString? else { return }
+private func matches(in string: String, term: String, visit: (NSRange) -> Void) {
+    let text = string as NSString
     var remaining = NSRange(location: 0, length: text.length)
     while remaining.length > 0 && !Task.isCancelled {
         let hit = text.range(of: term, options: .caseInsensitive, range: remaining)
-        guard hit.length > 0, visit(hit) else { return }
+        guard hit.length > 0 else { return }
+        visit(hit)
         let end = NSMaxRange(hit)
         remaining = NSRange(location: end, length: text.length - end)
     }
@@ -20,29 +21,69 @@ private struct MatchPage: Sendable {
     let before: Int
 }
 
-// The scan owns its own PDFKit objects, never the ones UIKit is drawing.
+// PDFKit retains extracted glyphs for the lifetime of the document. Use a
+// short-lived worker document per block; only text goes into the local cache.
 private actor PDFScan {
-    func run(url: URL, term: String, start: Int,
-             publish: @MainActor @Sendable ([MatchPage], Bool) -> Void) async throws {
-        guard let pdf = PDFDocument(url: url), !pdf.isLocked, start < pdf.pageCount else {
+    private let blockSize = 16
+
+    private nonisolated func text(_ range: Range<Int>, file: URL, cache: URL) throws -> [String] {
+        try Task.checkCancellation()
+        let path = cache.appending(path: String(range.lowerBound))
+        if let data = try? Data(contentsOf: path),
+           let pages = try? JSONDecoder().decode([String].self, from: data),
+           pages.count == range.count { return pages }
+
+        guard let pdf = PDFDocument(url: file), !pdf.isLocked, range.upperBound <= pdf.pageCount else {
             throw ReadingError("Can’t search this PDF.")
         }
+        let pages = try range.map { index in
+            try Task.checkCancellation()
+            return try autoreleasepool {
+                guard let page = pdf.page(at: index) else { throw ReadingError("Can’t read PDF page.") }
+                return page.string ?? ""
+            }
+        }
+        // The cache may have been purged, locked or run out of space.
+        try? JSONEncoder().encode(pages).write(to: path, options: [.atomic, .completeFileProtection])
+        return pages
+    }
+
+    func run(store: ReadingStore, term: String, start: Int, pageCount: Int,
+             publish: @MainActor @Sendable ([MatchPage], Bool) -> Void) async throws {
+        let cache = URL.cachesDirectory.appending(path: "Find-v1/\(store.id)", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        var scanned = 0
         var total = 0
         var batch: [MatchPage] = []
         var lastUpdate = ContinuousClock.now
-        for offset in 0..<pdf.pageCount {
+        while scanned < pageCount {
             try Task.checkCancellation()
-            let index = (start + offset) % pdf.pageCount
+            let next = (start + scanned) % pageCount
+            let first = next - next % blockSize
+            // At most two independent PDFKit documents, never a queue of
+            // unbounded page jobs. Consume both blocks in document order.
+            let middle = min(first + blockSize, pageCount)
+            let end = min(middle + blockSize, pageCount)
+            let limit = min(end, next + pageCount - scanned)
+            async let following = middle < limit ? autoreleasepool {
+                try text(middle..<end, file: store.file.url, cache: cache)
+            } : []
+            let left = try autoreleasepool { try text(first..<middle, file: store.file.url, cache: cache) }
+            let right = try await following
+            try Task.checkCancellation()
             autoreleasepool {
-                guard let page = pdf.page(at: index) else { return }
-                var count = 0
-                matches(on: page, term: term) { _ in count += 1; return true }
-                if count > 0 {
-                    batch.append(MatchPage(index: index, count: count, before: total))
-                    total += count
+                for index in next..<limit {
+                    var count = 0
+                    let string = index < middle ? left[index - first] : right[index - middle]
+                    matches(in: string, term: term) { _ in count += 1 }
+                    if count > 0 {
+                        batch.append(MatchPage(index: index, count: count, before: total))
+                        total += count
+                    }
                 }
             }
-            let finished = offset + 1 == pdf.pageCount
+            scanned += limit - next
+            let finished = scanned == pageCount
             if finished || (!batch.isEmpty && (batch[0].before == 0 || lastUpdate.duration(to: .now) >= .milliseconds(100))) {
                 await publish(batch, finished)
                 batch.removeAll(keepingCapacity: true)
@@ -61,6 +102,7 @@ struct FindInPDF: View {
     @State private var earlier = 0
     @State private var group = 0
     @State private var hit = 0
+    @State private var ranges: [NSRange] = []
     @State private var finished = false
     @State private var failed = false
     @State private var savedOrigin = false
@@ -97,12 +139,17 @@ struct FindInPDF: View {
                     if !finished { ProgressView().controlSize(.small) }
                     Text(status).font(.subheadline).monospacedDigit()
                     Spacer()
-                    Button("Previous match", systemImage: "chevron.up") { step(backward: true) }
+                    Button { step(backward: true) } label: {
+                        Image(systemName: "chevron.up").frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                        .accessibilityLabel("Previous match")
                         .disabled(total < 2 || (!finished && group == 0 && hit == 0))
-                    Button("Next match", systemImage: "chevron.down") { step(backward: false) }
+                    Button { step(backward: false) } label: {
+                        Image(systemName: "chevron.down").frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                        .accessibilityLabel("Next match")
                         .disabled(total < 2 || (!finished && pages[group].before + hit + 1 == total))
                 }
-                .labelStyle(.iconOnly).buttonStyle(MatchButton())
             }
         }
         .padding(.horizontal, 14)
@@ -116,6 +163,7 @@ struct FindInPDF: View {
     }
 
     private func search(_ term: String) async {
+        ranges.removeAll(keepingCapacity: true)
         pages.removeAll(keepingCapacity: true)
         earlier = 0
         group = 0
@@ -126,8 +174,8 @@ struct FindInPDF: View {
         guard !term.isEmpty else { return }
         let start = book.page - 1
         do {
-            try await Task.sleep(for: .milliseconds(250))
-            try await PDFScan().run(url: book.store.file.url, term: term, start: start) { batch, done in
+            try await Task.sleep(for: .milliseconds(140))
+            try await PDFScan().run(store: book.store, term: term, start: start, pageCount: book.document.pageCount) { batch, done in
                 guard !Task.isCancelled else { return }
                 let first = pages.isEmpty && !batch.isEmpty
                 pages.append(contentsOf: batch)
@@ -141,6 +189,7 @@ struct FindInPDF: View {
 
     private func step(backward: Bool) {
         focused = false
+        let previous = group
         hit += backward ? -1 : 1
         if hit < 0 {
             group = group == 0 ? pages.count - 1 : group - 1
@@ -149,26 +198,20 @@ struct FindInPDF: View {
             group = (group + 1) % pages.count
             hit = 0
         }
+        if previous != group { ranges.removeAll(keepingCapacity: true) }
         reveal()
     }
 
     private func reveal() {
         guard let page = book.document.page(at: pages[group].index) else { return }
-        var skip = hit
-        matches(on: page, term: term) { range in
-            if skip > 0 { skip -= 1; return true }
-            if let selection = page.selection(for: range) {
-                book.canvas.showMatch(selection, on: page, saveOrigin: !savedOrigin)
-                savedOrigin = true
-            }
-            return false
+        if ranges.isEmpty, let text = page.string {
+            var found = [NSRange]()
+            found.reserveCapacity(pages[group].count)
+            matches(in: text, term: term) { found.append($0) }
+            ranges = found
         }
-    }
-
-    private struct MatchButton: ButtonStyle {
-        func makeBody(configuration: Configuration) -> some View {
-            configuration.label.frame(width: 44, height: 44).contentShape(Rectangle())
-                .foregroundStyle(.tint).opacity(configuration.isPressed ? 0.5 : 1)
-        }
+        guard ranges.indices.contains(hit), let selection = page.selection(for: ranges[hit]) else { return }
+        book.canvas.showMatch(selection, on: page, saveOrigin: !savedOrigin)
+        savedOrigin = true
     }
 }

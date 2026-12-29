@@ -248,7 +248,7 @@ final class PDFCanvas: PDFView, @MainActor PDFPageOverlayViewProvider, @MainActo
             return
         }
         let rect = selection.bounds(for: page)
-        let target = CGPoint(x: bounds.midX, y: bounds.midY + 45)
+        let target = CGPoint(x: bounds.midX, y: bounds.midY)
         center(CGPoint(x: rect.midX, y: rect.midY), on: page, at: target, in: scroll)
     }
 

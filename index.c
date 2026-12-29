@@ -15,6 +15,7 @@ typedef struct {
     int fd;
     uint64_t length;
     uint32_t pages;
+    uint32_t start;
     atomic_uint demand;
     atomic_bool running, cancelled;
     atomic_uint refs;
@@ -65,12 +66,14 @@ static void *build(void *arg) {
     sqlite3_stmt *has = NULL, *insert = NULL;
     if (sqlite3_prepare_v2(ix->db, "SELECT 1 FROM pages WHERE n=?", -1, &has, NULL) != SQLITE_OK ||
         sqlite3_prepare_v2(ix->db, "INSERT OR IGNORE INTO pages VALUES (?,?,?)", -1, &insert, NULL) != SQLITE_OK) goto done;
-    // Batches are committed atomically. Resume holes after a quit, and serve
-    // an interactive search ahead of the sequential background pass.
-    for (uint64_t next = 1; next <= ix->pages && !atomic_load(&ix->cancelled);) {
+    // Follow the reader's scan order from the current page, wrapping once.
+    // A new query can demand an earlier batch without skipping a hole.
+    uint64_t batches = ((uint64_t)ix->pages + INDEX_BATCH - 1) / INDEX_BATCH;
+    for (uint64_t i = 0; i < batches && !atomic_load(&ix->cancelled);) {
+        uint32_t next = 1 + ((ix->start + i) % batches) * INDEX_BATCH;
         uint32_t wanted = atomic_exchange(&ix->demand, 0);
-        uint32_t first = wanted ? 1 + (wanted - 1) / INDEX_BATCH * INDEX_BATCH : (uint32_t)next;
-        if (first == next) next += INDEX_BATCH;
+        uint32_t first = wanted ? 1 + (wanted - 1) / INDEX_BATCH * INDEX_BATCH : next;
+        if (first == next) i++;
         sqlite3_bind_int64(has, 1, first);
         int rc = sqlite3_step(has);
         sqlite3_reset(has);
@@ -92,7 +95,7 @@ done:
     return NULL;
 }
 
-uint64_t ox_pdf_index(int32_t fd, uint64_t length, uint32_t pages, const char *path, size_t size) {
+uint64_t ox_pdf_index(int32_t fd, uint64_t length, uint32_t pages, uint32_t start, const char *path, size_t size) {
     if (!size || path[size - 1]) return 0;
     // Extracted text may be private even if the cache parent is world-readable.
     int file = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
@@ -114,6 +117,7 @@ uint64_t ox_pdf_index(int32_t fd, uint64_t length, uint32_t pages, const char *p
     ix->fd = dup(fd);
     ix->length = length;
     ix->pages = pages;
+    ix->start = (start - 1) / INDEX_BATCH;
     atomic_init(&ix->demand, 0);
     atomic_init(&ix->cancelled, false);
     atomic_init(&ix->running, true);
