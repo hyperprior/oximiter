@@ -69,6 +69,18 @@ private struct Mark: Sendable {
     }
 }
 
+private enum CopyText: String, CaseIterable, Sendable {
+    case ocr = "OCR", original = "Original text", imageOnly = "Image only"
+
+    var notice: String {
+        switch self {
+        case .ocr: "On-device OCR may misread visible text."
+        case .original: "Trusted PDFs only. Words touching blackouts are omitted, but hidden or misplaced text can survive. Scans need OCR."
+        case .imageOnly: "The copy contains images only."
+        }
+    }
+}
+
 private actor MarkupPDF {
     let store: ReadingStore
     let count: Int
@@ -86,7 +98,7 @@ private actor MarkupPDF {
         return pdf
     }
 
-    private func raster(_ pdf: CGPDFDocument, page number: Int, marks: [Mark]) throws -> (CGImage, CGRect) {
+    private func raster(_ pdf: CGPDFDocument, page number: Int, marks: [Mark]) throws -> (CGImage, CGRect, CGContext) {
         let failure = ReadingError("Couldn’t render page \(number).")
         guard let page = pdf.page(at: number) else { throw failure }
         let crop = page.getBoxRect(.cropBox).intersection(page.getBoxRect(.mediaBox))
@@ -113,7 +125,7 @@ private actor MarkupPDF {
             Mark.paint(marks, in: bitmap, pixels: pixels)
         }
         guard let image = bitmap.makeImage() else { throw failure }
-        return (image, CGRect(origin: .zero, size: size))
+        return (image, CGRect(origin: .zero, size: size), bitmap)
     }
 
     func preview(_ page: Int) throws -> CGImage {
@@ -123,14 +135,17 @@ private actor MarkupPDF {
         }
     }
 
-    private func write(_ marks: [Mark], searchable: Bool, to url: URL) throws {
+    private func write(_ marks: [Mark], textLayer: CopyText, to url: URL) throws {
         let edits = Dictionary(grouping: marks, by: \.page)
         try store.file.read { source in
             guard try ReadingStore.identify(source) == store.id else {
                 throw ReadingError("The original PDF changed. Reopen it before editing.")
             }
             let pdf = try open(source)
-            // Neither the encoder nor text recognition sees the source page.
+            let original = textLayer == .original ? PDFDocument(url: source) : nil
+            if textLayer == .original && original?.pageCount != count {
+                throw ReadingError("Couldn’t open the original text layer. Try OCR or image only.")
+            }
             guard let output = CGContext(url as CFURL, mediaBox: nil, nil) else {
                 throw ReadingError("Couldn’t create the PDF copy.")
             }
@@ -138,20 +153,24 @@ private actor MarkupPDF {
             for number in 1...count {
                 try autoreleasepool {
                     let pageMarks = edits[number] ?? []
-                    let (image, bounds) = try raster(pdf, page: number, marks: pageMarks)
+                    let (image, bounds, bitmap) = try raster(pdf, page: number, marks: pageMarks)
                     var box = bounds
                     let data = Data(bytes: &box, count: MemoryLayout<CGRect>.size)
                     output.beginPDFPage([kCGPDFContextMediaBox as String: data] as CFDictionary)
                     defer { output.endPDFPage() }
                     output.draw(image, in: bounds)
-                    if searchable {
+                    if textLayer != .imageOnly {
                         let pixels = CGSize(width: image.width, height: image.height)
                         let masks = pageMarks.compactMap { $0.tool == .redact ? $0.pixelRect(pixels).integral : nil }
-                        let recognized = masks.withUnsafeBufferPointer {
-                            ox_write_recognized_text(output, image, bounds, $0.baseAddress, $0.count)
+                        let written = masks.withUnsafeBufferPointer { buffer in
+                            if let original {
+                                return ox_write_original_text(output, bitmap, bounds, buffer.baseAddress, buffer.count,
+                                                              original, UInt32(number))
+                            }
+                            return ox_write_recognized_text(output, image, bounds, buffer.baseAddress, buffer.count)
                         }
-                        guard recognized else {
-                            throw ReadingError("Text recognition failed on page \(number). Try turning off searchable text.")
+                        guard written else {
+                            throw ReadingError("Couldn’t add text on page \(number). Try a different text mode.")
                         }
                     }
                 }
@@ -159,7 +178,7 @@ private actor MarkupPDF {
         }
     }
 
-    func save(_ marks: [Mark], searchable: Bool) throws -> URL {
+    func save(_ marks: [Mark], textLayer: CopyText) throws -> URL {
         let manager = FileManager.default
         let original = store.file.url
         let parent = store.folder?.containsBook(original) == true ? original.deletingLastPathComponent() : URL.documentsDirectory
@@ -167,7 +186,7 @@ private actor MarkupPDF {
                                       appropriateFor: parent, create: true)
         defer { try? manager.removeItem(at: staging) }
         let temporary = staging.appending(path: "copy.pdf")
-        try write(marks, searchable: searchable, to: temporary)
+        try write(marks, textLayer: textLayer, to: temporary)
         guard let check = CGPDFDocument(temporary as CFURL), check.isUnlocked, check.numberOfPages == count,
               (1...count).allSatisfy({ check.page(at: $0) != nil }),
               try ReadingStore.identify(temporary) != store.id else {
@@ -305,7 +324,7 @@ struct MarkupEditor: View {
     @State private var jumping = false
     @State private var destination = ""
     @State private var reviewing = false
-    @State private var searchable = true
+    @State private var textLayer = CopyText.ocr
     @State private var discarding = false
     @State private var saving = false
     @State private var loadError: String?
@@ -322,9 +341,10 @@ struct MarkupEditor: View {
         NavigationStack {
             VStack {
                 if reviewing {
-                    Toggle("Searchable text (OCR)", isOn: $searchable).padding(.horizontal)
-                    Text("Check every blackout. The copy removes covered pixels, links and prior annotations. The original stays unchanged. " +
-                         (searchable ? "On-device OCR may misread visible text." : "The copy contains images only."))
+                    Picker("Copy text", selection: $textLayer) {
+                        ForEach(CopyText.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }.pickerStyle(.segmented).padding(.horizontal)
+                    Text("Check every blackout. The copy removes covered pixels, links and prior annotations. The original stays unchanged. " + textLayer.notice)
                         .font(.footnote).padding(.horizontal)
                 } else {
                     Picker("Tool", selection: $tool) {
@@ -409,16 +429,16 @@ struct MarkupEditor: View {
         .disabled(saving)
         .interactiveDismissDisabled(saving || !marks.isEmpty)
         .overlay {
-            if saving { ProgressView(searchable ? "Recognizing visible text…" : "Saving image-only copy…").padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12)) }
+            if saving { ProgressView(textLayer == .ocr ? "Recognizing visible text…" : "Saving copy…").padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12)) }
         }
     }
 
     private func save() {
         saving = true
-        let task = UIApplication.shared.beginBackgroundTask(withName: "Save image-only PDF")
+        let task = UIApplication.shared.beginBackgroundTask(withName: "Save edited PDF")
         Task {
             defer { UIApplication.shared.endBackgroundTask(task) }
-            do { saved(try await pdf.save(marks, searchable: searchable)) }
+            do { saved(try await pdf.save(marks, textLayer: textLayer)) }
             catch { saving = false; saveError = error.localizedDescription }
         }
     }
