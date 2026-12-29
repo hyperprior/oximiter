@@ -61,10 +61,9 @@ priv fn render_preview(s: Reader, doc: u64, scene: ui.Scene<Action>, mut window:
 
 priv fn preview_card(preview: LinkPreview, mut v: ui.View<Action>) {
     let floating = v.style(ui.Style { overlay: true, blocks_input: false })
-    let panel = v.style(ui.Style { radius: 7.0, bg: .Some(ui.Color.srgb(39, 42, 45, 1.0)),
-        border_w: 1.0, border: .Some(ui.Color.srgb(122, 111, 91, 1.0)) })
-    let title = v.style(ui.Style { color: .Some(ui.Color.srgb(249, 198, 125, 1.0)), font: ui.Font { face: ui.FACE_SEMIBOLD } })
-    let hint = v.style(ui.Style { color: .Some(ui.Color.srgb(197, 201, 204, 1.0)), font: ui.Font { size_pt: 12.0 } })
+    let panel = v.style(ui.Style { radius: 7.0, bg: .Some(CARD), border_w: 1.0, border: .Some(CRIMSON) })
+    let title = v.style(ui.Style { color: .Some(SCARLET), font: ui.Font { face: ui.FACE_SEMIBOLD } })
+    let hint = v.style(ui.Style { color: .Some(MUTED), font: ui.Font { size_pt: 12.0 } })
     let position = ui.Insets { left: preview.left, top: preview.top }
     let pad = ui.Insets { left: PREVIEW_PAD, right: PREVIEW_PAD, bottom: PREVIEW_PAD }
     let tile = preview.tile

@@ -12,6 +12,7 @@ priv enum AnnotationJob {
     Bookmark(Bookmark),
     EditNote(str),
     Remove(str),
+    ExportMarks(str),
 }
 
 priv fn location_page(location: str) -> u64 {
@@ -87,7 +88,7 @@ priv fn edit_note(mut mark: Highlight, dir: str) -> str needs { Pdf, std.sys.Fs,
     }
 }
 
-priv fn process_jobs(mut s: Reader, doc: u64, dir: str, window: ui.Window)
+priv fn process_jobs(mut s: Reader, doc: u64, dir: str, path: str, window: ui.Window)
     needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, Pdf } {
     let jobs = std.mem.replace(mut s.jobs, [])
     for job in move jobs {
@@ -135,6 +136,13 @@ priv fn process_jobs(mut s: Reader, doc: u64, dir: str, window: ui.Window)
                         break
                     }
                 }
+            },
+            .ExportMarks(input) => {
+                let text = marks_markdown(s.state, std.path.file_name(path) ?? "Document", mark_query(input))
+                let saved = save_markdown(path, text) catch {
+                    std.sys.IoError { kind, .. } => { s.status = "Export failed: ${kind.message()}"; continue },
+                }
+                s.status = "Saved ${std.path.file_name(saved) ?? saved} next to PDF"
             },
             .Remove(record) => {
                 remove_mark(dir, record) catch {

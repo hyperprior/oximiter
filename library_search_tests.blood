@@ -1,0 +1,51 @@
+namespace oximiter
+
+test "library search reaches finished books beyond recent rows, including offline marks" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let history = "/history"
+        std.sys.write_text("/Proof.pdf", "oldest")?
+        let id = document_id("/Proof.pdf")?
+        remember(history, "/Proof.pdf", id, 42)?
+        set_done("/db", id, true)?
+        let dir = "/db/v1/$id"
+        let ink = save_highlight(dir, Highlight { start: "page:19", end: "page:19", quote: "a theorem" })?
+        save_note(dir, ink, "Proof to review")?
+        let removed = save_bookmark(dir, Bookmark { location: "page:8", label: "proof" })?
+        remove_mark(dir, removed)?
+        std.sys.Fs.remove("/Proof.pdf")?
+        for n in 0..RECENT_LIMIT {
+            let path = "/$n.pdf"
+            std.sys.write_text(path, "$n")?
+            remember(history, path, document_id(path)?, 1)?
+        }
+        assert !shelf("/db", history)?.any({ item => item.book.id == id })
+        let books = std.json.decode<Vec<Recent>>(mobile_request("/db", ["catalog", history, "local"])?)?
+        let f = LibrarySearch { books }
+        let q = mark_query("PROOF")
+        library_titles(mut f, q)
+        assert f.hits.len() == 1 && f.hits[0].path == "/Proof.pdf"
+        for book in f.books { library_marks("/db", book, q, mut f.hits)? }
+        assert f.hits.len() == 2 && f.hits[1].source == "Note" && f.hits[1].page == 19
+        assert f.hits[1].id == id && f.hits[1].preview == "Proof to review"
+    }
+}
+
+test "library typing does not trigger shortcuts and Escape restores the prior shelf" {
+    let s = Library { items: [], filter: .Done }
+    let scene = ui.Scene.new<LibraryAction>(800.0, 550.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_library)
+    scene.input_with(mut s, .Key { key: .Char { ch: '/' } }, draw_library, library_input)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_library)
+    scene.input_with(mut s, .Commit { text: "store 1" }, draw_library, library_input)
+    assert s.find.open && s.find.input == "store 1" && !s.browse_requested && !s.stats_open
+    s.find.hits.push(LibraryHit { path: "/a.pdf", id: "a", source: "PDF", page: 3 })
+    scene.invalidate()
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw_library)
+    scene.input_with(mut s, .Key { key: .Enter }, draw_library, library_input)
+    assert s.pending == .Some("/a.pdf")
+    let hit = s.result ?? LibraryHit { path: "", id: "", source: "" }
+    assert hit.page == 3 && hit.id == "a"
+    scene.input_with(mut s, .Key { key: .Escape }, draw_library, library_input)
+    assert !s.find.open && s.filter == .Done && s.find.hits.is_empty()
+}

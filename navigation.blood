@@ -19,6 +19,8 @@ priv enum Action {
     AskRemove(str), ConfirmRemove, CancelRemove,
     Back, OpenWeb, DeletePages, EditRange(str), ReviewCut, SaveCopy,
     Find, Query(str), Match(bool),
+    SearchMarks, FilterMarks(str), ExportMarks,
+    Markup, Tool(InkTool), UndoInk, ReviewInk, CycleTextLayer, ApplyInk, DiscardInk,
 }
 
 priv struct Reader {
@@ -35,6 +37,7 @@ priv struct Reader {
     page_range: str = "",
     cut: Option<PageCut> = .None,
     exporting: bool = false,
+    markup: Markup = Markup {},
     selection: Option<Highlight> = .None,
     focus_rect: Option<MarkRect> = .None,
     naming: bool = false,
@@ -42,6 +45,8 @@ priv struct Reader {
     cache: u64 = 0,
     name: str = "",
     marks: bool = false,
+    filtering_marks: bool = false,
+    mark_input: str = "",
     pending_remove: str = "",
     library: bool = false,
     status: str = "",
@@ -180,11 +185,20 @@ priv fn pan(mut s: Reader, dx: f32, dy: f32) {
 }
 
 priv fn handle(mut s: Reader, move action: Action, move cmds: ui.Cmds<Action>) -> ui.Cmds<Action> {
+    if s.markup.active && markup_action(mut s, action) { return move cmds }
     if s.help && !(action is .Help | .Quit | .Escape | .Library | .Find) { return move cmds }
     if s.naming && !(action is .EditName(_) | .SaveBookmark | .Escape | .Quit) { return move cmds }
     if s.deleting && !(action is .EditRange(_) | .ReviewCut | .SaveCopy | .Escape | .Quit) { return move cmds }
     if !s.web.is_empty() && !(action is .OpenWeb | .Escape | .Quit) { return move cmds }
-    if s.search.open && action is .Escape | .Help | .Jump | .NewBookmark {
+    if s.filtering_marks && s.web.is_empty() && action is .Escape | .Marks | .Rail | .Find | .NewBookmark | .DeletePages | .Help | .Markup {
+        if action is .Escape && !s.pending_remove.is_empty() { s.pending_remove = ""; return move cmds }
+        s.filtering_marks = false
+        s.mark_input = ""
+        s.status = ""
+        cmds.focus(ui.Id.none())
+        if action is .Escape { return move cmds }
+    }
+    if s.search.open && action is .Escape | .Help | .Jump | .NewBookmark | .SearchMarks {
         s.search = Search {}
         cmds.focus(ui.Id.none())
         if action is .Escape { return move cmds }
@@ -197,6 +211,15 @@ priv fn handle(mut s: Reader, move action: Action, move cmds: ui.Cmds<Action>) -
         .OpenWeb => {
             if !s.web.is_empty() { s.jobs.push(.OpenWeb(std.mem.replace(mut s.web, ""))) }
         },
+        .Markup => {
+            set_markup(mut s, true)
+            s.selection = .None
+            s.drag = .None
+            s.status = ""
+            s.pending_remove = ""
+            s.marks = false
+        },
+        .Tool(_) | .UndoInk | .ReviewInk | .CycleTextLayer | .ApplyInk | .DiscardInk => {},
         .DeletePages => {
             if s.pages == 1 { s.status = "Only one page"; return move cmds }
             s.status = ""
@@ -263,6 +286,15 @@ priv fn handle(mut s: Reader, move action: Action, move cmds: ui.Cmds<Action>) -
             s.naming = false
         },
         .Marks => { s.marks = !s.marks; s.pending_remove = ""; s.dirty = true },
+        .SearchMarks => {
+            if !s.marks { s.marks = true; s.dirty = true }
+            s.filtering_marks = true
+            s.pending_remove = ""
+            s.status = ""
+            cmds.focus(ui.key("root").child("body").child("marks").child("filter").child("input"))
+        },
+        .FilterMarks(text) => { s.mark_input = move text; s.pending_remove = ""; s.status = "" },
+        .ExportMarks => s.jobs.push(.ExportMarks(s.mark_input.clone())),
         .EditNote(record) => s.jobs.push(.EditNote(move record)),
         .AskRemove(record) => s.pending_remove = move record,
         .CancelRemove => s.pending_remove = "",

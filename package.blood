@@ -2,14 +2,14 @@ Package {
     name: "oximiter"
     version: "0.1.0"
     entry: "oximiter.main"
-    toolchain: "0.0.25"
+    toolchain: "0.0.26"
     ffi: Ffi {
         symbols: ["oximiter_request", "ox_pdf_*"]
         macos: Link {
-            c_sources: ["pdf.c", "index.c", "selection.m", "presentation.m", "macos/application.m"]
+            c_sources: ["pdf.c", "index.c", "selection.m", "presentation.m", "ocr.m", "macos/application.m"]
             libs: ["sqlite3"]
             c_flags: ["-fobjc-arc"]
-            frameworks: ["CoreGraphics", "CoreFoundation", "PDFKit", "IOSurface", "QuartzCore", "AppKit", "UniformTypeIdentifiers"]
+            frameworks: ["CoreGraphics", "CoreFoundation", "CoreText", "Vision", "PDFKit", "IOSurface", "QuartzCore", "AppKit", "UniformTypeIdentifiers"]
         }
         linux: Link {
             c_sources: ["pdf.c", "index.c", "linux_note.c"]

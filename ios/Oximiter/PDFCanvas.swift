@@ -32,7 +32,7 @@ private final class HighlightOverlay: UIView {
                 path.addRect(convert(line.frame(in: crop), from: canvas))
             }
         }
-        layer.fillColor = UIColor.systemYellow.withAlphaComponent(0.4).cgColor
+        layer.fillColor = UIColor(Color.scarlet).withAlphaComponent(0.30).cgColor
         layer.path = path
     }
 }
@@ -241,7 +241,7 @@ final class PDFCanvas: PDFView, @MainActor PDFPageOverlayViewProvider, @MainActo
 
     func showMatch(_ selection: PDFSelection, on page: PDFPage, saveOrigin: Bool) {
         if saveOrigin { rememberPosition() }
-        selection.color = UIColor.systemOrange.withAlphaComponent(0.55)
+        selection.color = UIColor(Color.scarlet).withAlphaComponent(0.50)
         highlightedSelections = [selection]
         guard let scroll = readingScrollView else {
             go(to: selection)
@@ -445,6 +445,6 @@ struct DocumentView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> PDFCanvas { canvas }
     func updateUIView(_ view: PDFCanvas, context: Context) {
-        view.backgroundColor = .secondarySystemBackground
+        view.backgroundColor = .black
     }
 }

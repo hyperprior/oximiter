@@ -42,7 +42,6 @@ priv fn remember(history: str, path: str, id: str, pages: u64, shared_root: str 
     for book in move previous {
         if book.path == books[0].path || book.id == id { continue }
         books.push(move book)
-        if books.len() == RECENT_LIMIT { break }
     }
     std.sys.write_text(history, std.json.encode(books))?
     if !shared_root.is_empty() { publish_books(shared_root, history, books)? }
@@ -65,13 +64,11 @@ priv fn recent_page(root: str, book: Recent) -> u64 needs { std.sys.Fs } fails {
 }
 
 priv fn shelf(root: str, history: str, shared: bool = false) -> Vec<ShelfItem> needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
-    let books = read_recent(history)?
-    if shared { shared_books(root, mut books)? }
-    let items: Vec<ShelfItem> = Vec.with_capacity(std.num.min(books.len(), RECENT_LIMIT))
+    let books = catalog(root, history, shared, RECENT_LIMIT)?
+    let items: Vec<ShelfItem> = Vec.with_capacity(books.len())
     let completions = "$root/completions"
     let has_completions = !books.is_empty() && (marker_dir(completions) ?? false)
     for book in move books {
-        if items.any({ item => item.book.id == book.id || item.book.path == book.path }) { continue }
         let available = std.sys.Fs.exists(book.path) ?? false
         // A broken or partially synced record must not hide the rest of the shelf.
         let page = recent_page(root, book) ?? 0
@@ -81,7 +78,6 @@ priv fn shelf(root: str, history: str, shared: bool = false) -> Vec<ShelfItem> n
             if marker_dir(dir) ?? false { done = (latest_completion(dir) ?? Completion {}).done }
         }
         items.push(ShelfItem { book: move book, page, available, done })
-        if items.len() == RECENT_LIMIT { break }
     }
     move items
 }

@@ -1,0 +1,164 @@
+namespace oximiter
+
+// The catalog is larger than the home screen. Keep the same most-recent-wins
+// rules for moved PDFs and for paths that now point to a different edition.
+priv fn catalog(root: str, history: str, shared: bool, limit: u64 = std.u64.MAX) -> Vec<Recent>
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let books = read_recent(history)?
+    if shared { shared_books(root, mut books)? }
+    let paths = Set.new<str>()
+    let ids = Set.new<str>()
+    let unique: Vec<Recent> = []
+    for book in move books {
+        if paths.contains(book.path) || ids.contains(book.id) { continue }
+        let _ = paths.insert(book.path.clone())
+        let _ = ids.insert(book.id.clone())
+        unique.push(move book)
+        if unique.len() == limit { break }
+    }
+    move unique
+}
+
+@derive(std.Json)
+priv struct LibraryHit {
+    path: str,
+    id: str,
+    source: str,
+    page: u64 = 0,
+    count: u64 = 1,
+    preview: str = "",
+}
+
+priv struct LibrarySearch {
+    open: bool = false,
+    input: str = "",
+    restart: bool = false,
+    ready_at: u64 = 0,
+    books: Vec<Recent> = [],
+    hits: Vec<LibraryHit> = [],
+    marks: u64 = 0,
+    scanned: u64 = 0,
+    unavailable: u64 = 0,
+    bad_marks: u64 = 0,
+}
+
+priv fn library_titles(mut f: LibrarySearch, q: MarkQuery) {
+    if q.text.is_empty() || q.page_only { return }
+    for book in f.books {
+        let name = std.path.file_name(book.path) ?? book.path.clone()
+        if matches_text(name, q.text) {
+            f.hits.push(LibraryHit { path: book.path.clone(), id: book.id.clone(), source: "Title" })
+        }
+    }
+}
+
+priv fn library_marks(root: str, book: Recent, q: MarkQuery, mut hits: Vec<LibraryHit>)
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let state = load_state("$root/v1/${book.id}")?
+    filter_marks(mut state, q)
+    for mark in state.bookmarks {
+        hits.push(LibraryHit { path: book.path.clone(), id: book.id.clone(), source: "Bookmark",
+            page: location_page(mark.location), preview: excerpt(mark.label, q.text) })
+    }
+    for mark in state.highlights {
+        let note = !mark.note.is_empty() && matches_text(mark.note, q.text)
+        hits.push(LibraryHit { path: book.path.clone(), id: book.id.clone(), source: if note { "Note" } else { "Highlight" },
+            page: location_page(mark.start), preview: excerpt(if note { mark.note } else { mark.quote }, q.text) })
+    }
+}
+
+// Only one PDF and one index worker are active. Editing the query or leaving
+// the library releases both, without discarding completed local cache batches.
+priv struct BookScan {
+    doc: u64 = 0,
+    cache: u64 = 0,
+    search: Search = Search {},
+}
+
+priv fn release_scan(mut scan: BookScan) needs { Pdf } {
+    if scan.doc == 0 { return }
+    Pdf.index_close(scan.cache)
+    Pdf.close(scan.doc)
+    scan = BookScan {}
+}
+
+priv fn start_scan(book: Recent, cache: str, term: str) -> BookScan needs { std.sys.Fs, Pdf } fails { std.sys.IoError, Problem } {
+    let file = std.sys.Fs.open(book.path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move file)
+    let stat = std.sys.Fs.stat_fd(file)?
+    // Never populate the old edition's index with bytes from a replacement.
+    if stat.kind != .File || stat.len == 0 || hash_document(file)? != book.id { fail Problem { message: "PDF changed" } }
+    let fd = file.borrow().raw_fd()
+    let doc = Pdf.open(fd, stat.len)
+    if doc == 0 { fail Problem { message: "Unreadable PDF" } }
+    if Pdf.count(doc) != book.pages { Pdf.close(doc); fail Problem { message: "Page count changed" } }
+    let index = start_index(cache, book.id, fd, stat.len, book.pages, 1)
+    BookScan { doc, cache: index, search: Search { term: search_bytes(term), ready_at: 1 } }
+}
+
+priv fn library_busy(f: LibrarySearch) -> bool {
+    f.restart || f.ready_at != 0 || f.marks < f.books.len() || f.scanned < f.books.len()
+}
+
+priv fn scan_library(mut f: LibrarySearch, mut scan: BookScan, root: str, local: LocalFiles, interactive: bool)
+    -> bool needs { std.sys.Fs, std.sys.Clock, Pdf } fails { std.sys.IoError, Problem } {
+    if f.restart {
+        release_scan(mut scan)
+        f.restart = false
+        if f.input.trim().is_empty() { return true }
+        f.ready_at = if interactive { std.sys.Clock.now() + 180000000 } else { 1 }
+    }
+    if f.ready_at != 0 {
+        if interactive && std.sys.Clock.now() < f.ready_at { return false }
+        f.ready_at = 0
+        f.books = catalog(root, local.history, local.shared)?
+        let q = mark_query(f.input)
+        library_titles(mut f, q)
+        if q.page_only { f.scanned = f.books.len() }
+        return true
+    }
+    if f.marks < f.books.len() {
+        let q = mark_query(f.input)
+        let start = std.sys.Clock.now()
+        while f.marks < f.books.len() {
+            library_marks(root, f.books[f.marks], q, mut f.hits) catch {
+                Problem { .. } | std.sys.IoError { .. } => { f.bad_marks += 1 },
+            }
+            f.marks += 1
+            if std.sys.Clock.now() - start >= 5000000 { break }
+        }
+        return true
+    }
+    if f.scanned >= f.books.len() { return false }
+    let book = f.books[f.scanned]
+    if scan.doc == 0 {
+        scan = start_scan(book, local.cache, f.input.trim()) catch {
+            Problem { .. } | std.sys.IoError { .. } => { f.unavailable += 1; f.scanned += 1; return true },
+        }
+    }
+    let previous = scan.search.total
+    let finished = scan_pages(mut scan.search, scan.doc, scan.cache, book.pages)
+    let changed = previous != scan.search.total
+    if changed {
+        if previous == 0 {
+            f.hits.push(LibraryHit { path: book.path.clone(), id: book.id.clone(), source: "PDF",
+                page: scan.search.matches[0].page, count: scan.search.total })
+        } else { f.hits[f.hits.len() - 1].count = scan.search.total }
+    }
+    if finished { release_scan(mut scan); f.scanned += 1 }
+    finished || changed
+}
+
+priv fn search_catalog(root: str, local: LocalFiles, term: str) -> str
+    needs { std.sys.Fs, std.sys.Clock, Pdf } fails { std.sys.IoError, Problem } {
+    if term.trim().is_empty() { fail Problem { message: "Enter a search term" } }
+    let f = LibrarySearch { input: term.clone(), restart: true }
+    let scan = BookScan {}
+    defer release_scan(mut scan)
+    while library_busy(f) {
+        if !scan_library(mut f, mut scan, root, local, false)? && scan.search.ready_at > std.sys.Clock.now() {
+            std.sys.Clock.sleep(std.time.Duration { ns: 4000000 })
+        }
+    }
+    "{\"hits\":${std.json.encode(f.hits)},\"unavailable\":${f.unavailable},\"bad_marks\":${f.bad_marks}}"
+}

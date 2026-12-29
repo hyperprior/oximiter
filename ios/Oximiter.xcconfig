@@ -15,6 +15,7 @@ SWIFT_VERSION = 6.0
 SWIFT_OBJC_BRIDGING_HEADER = Oximiter/Bridge.h
 LIBRARY_SEARCH_PATHS = $(inherited) "$(DERIVED_FILE_DIR)"
 CLANG_ENABLE_MODULES = YES
+OTHER_LDFLAGS = $(inherited) -framework Vision -framework CoreText
 DEAD_CODE_STRIPPING = YES
 // The Blood compiler reads the package outside SRCROOT and its per-user cache.
 ENABLE_USER_SCRIPT_SANDBOXING = NO

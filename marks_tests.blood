@@ -1,0 +1,74 @@
+namespace oximiter
+
+test "search uses live labels, full quotes, latest notes and exact page ranges" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("/book.pdf", "book")?
+        let id = document_id("/book.pdf")?
+        let dir = "/db/v1/$id"
+        save_position(dir, "page:8")?
+        let _ = save_bookmark(dir, Bookmark { location: "page:12", label: "Proof 3" })?
+        let hidden = save_bookmark(dir, Bookmark { location: "page:3", label: "Proof removed" })?
+        remove_mark(dir, hidden)?
+        let ink = save_highlight(dir, Highlight { start: "2:4", end: "4:9", quote: "A long selection with a lemma near the end" })?
+        save_note(dir, ink, "old version")?
+        save_note(dir, ink, "VÉRIFIER\n第二段")?
+        let proof = std.json.decode<ReadingState>(request("/db", ["show", "/book.pdf", "  pROOF  "])?)?
+        assert proof.position == .Some("page:8") && proof.highlights.is_empty()
+        assert proof.bookmarks.len() == 1 && proof.bookmarks[0].label == "Proof 3"
+        for term in ["lemma", "vérifier", "第二", "PAGE:3", "page:4"] {
+            let result = std.json.decode<ReadingState>(request("/db", ["show", "/book.pdf", term.clone()])?)?
+            assert result.bookmarks.is_empty() && result.highlights.len() == 1 && result.highlights[0].record == ink
+        }
+        let both = std.json.decode<ReadingState>(request("/db", ["show", "/book.pdf", "3"])?)?
+        assert both.bookmarks.len() == 1 && both.highlights.len() == 1
+        let md = request("/db", ["markdown", "/book.pdf", "vérifier"])?
+        assert md.contains("Pages 2–4") && md.contains("lemma near the end") && md.contains("**Note:** VÉRIFIER  \n第二段")
+        assert !md.contains("Proof") && !md.contains(ink) && !md.contains("old version")
+        assert request("/db", ["markdown", "/book.pdf", "old version"])?.contains("No matching annotations")
+    }
+}
+
+test "Markdown orders pages numerically, quotes multiline text and never overwrites a previous export" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("/Read.PDF", "original")?
+        let _ = request("/db", ["bookmark", "/Read.PDF", "page:12", "Appendix"])?
+        let _ = request("/db", ["highlight", "/Read.PDF", "page:2", "page:2", "λ * 2\r\n\n# title <img>"])?
+        let _ = request("/db", ["bookmark", "/Read.PDF", "epubcfi(/4)", "Other"])?
+        let md = request("/db", ["markdown", "/Read.PDF"])?
+        assert md == "# Annotations — Read.PDF\n\n## Page 2 · Highlight\n\n> λ \\* 2\n> \n> \\# title \\<img\\>\n\n## Page 12 · Bookmark\n\nAppendix\n\n## epubcfi(/4) · Bookmark\n\nOther"
+        let snapshot = request("/db", ["show", "/Read.PDF", "page:12"])?
+        let phone = mobile_request("/db", ["format-marks", "Read.PDF", snapshot])?
+        assert phone == request("/db", ["markdown", "/Read.PDF", "page:12"])?
+        let first = save_markdown("/Read.PDF", md)?
+        let second = save_markdown("/Read.PDF", phone)?
+        assert first == "/Read (marks).md" && second == "/Read (marks 2).md"
+        assert std.text.from_utf8(std.sys.Fs.read(first)?)? == md
+        assert std.text.from_utf8(std.sys.Fs.read(second)?)? == phone
+        assert std.text.from_utf8(std.sys.Fs.read("/Read.PDF")?)? == "original"
+    }
+}
+
+test "mark search owns typing until Escape and leaves PDF find separate" {
+    let s = Reader { page: 2, pages: 12 }
+    s.state.bookmarks.push(Bookmark { location: "page:12", label: "book", record: "bookmark-a" })
+    let scene = ui.Scene.new<Action>(860.0, 600.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Key { key: .Char { ch: '/' } }, draw, handle)
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Commit { text: "book" }, draw, handle)
+    assert s.marks && s.mark_input == "book" && !s.search.open && !s.naming && !s.library && s.page == 2
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    let export = ui.key("root").child("body").child("marks").child("export")
+    let button = scene.rect_of(export) ?? ui.Rect.default()
+    let x = button.x + button.w * 0.5
+    let y = button.y + button.h * 0.5
+    scene.input_with(mut s, .Down { x, y }, draw, handle)
+    scene.input_with(mut s, .Up { x, y }, draw, handle)
+    assert s.jobs.len() == 1 && s.jobs[0] is .ExportMarks("book")
+    scene.input_with(mut s, .Key { key: .Escape }, draw, handle)
+    assert s.marks && s.mark_input.is_empty() && !s.filtering_marks
+    let _ = scene.step_with(s, mut shell, ui.OutlineText {}, draw)
+    scene.input_with(mut s, .Key { key: .Char { ch: 'm' } }, draw, handle)
+    assert !s.marks
+}

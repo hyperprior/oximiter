@@ -6,6 +6,13 @@ priv fn mobile_request(root: str, move args: Vec<str>) -> str
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
     if !root.starts_with("/") || args.is_empty() { fail Problem { message: "invalid request" } }
     if args[0] == "identify" && args.len() == 2 { return document_id(args[1])? }
+    // Format the visible snapshot, not a fresh read that may include new synced marks.
+    if args[0] == "format-marks" && args.len() == 3 {
+        let state = std.json.decode<ReadingState>(args[2]) catch {
+            std.json.Bad { .. } => fail Problem { message: "invalid marks" },
+        }
+        return marks_markdown(state, args[1], mark_query(""))
+    }
     if args[0] == "stats" && args.len() == 1 { return std.json.encode(reading_stats(root)?) }
     if args[0] == "report" && args.len() == 1 { return std.json.encode(reading_report(root)?) }
     if args[0] == "set-done" && args.len() == 3 {
@@ -16,6 +23,9 @@ priv fn mobile_request(root: str, move args: Vec<str>) -> str
     if args[0] == "read-page" && args.len() == 3 {
         record_read(root, args[1], positive_number(args[2]))?
         return ""
+    }
+    if args[0] == "catalog" && args.len() == 3 {
+        return std.json.encode(catalog(root, args[1], args[2] == "shared")?)
     }
     if args[0] == "shelf" && args.len() == 3 {
         return std.json.encode(shelf(root, args[1], args[2] == "shared")?)

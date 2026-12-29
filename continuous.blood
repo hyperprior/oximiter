@@ -15,6 +15,7 @@ priv struct Sheet {
     y: f32,
     top: f32 = 0.0,
     density: f32 = 1.0,
+    base: bool = false,
 }
 
 priv fn page_layout(s: Reader, bounds: ui.Size) -> PageLayout {
@@ -60,7 +61,7 @@ priv fn show_sheet(doc: u64, mut window: ui.Window, mut pixels: Vec<u8>, mut s: 
         if s.sheets[i].tile.page != n { continue }
         s.sheets.swap(slot, i)
         let old = s.sheets[slot]
-        if old.full == full && old.density == density && old.x == x && old.tile.size.w == width &&
+        if old.base == s.markup.active && old.full == full && old.density == density && old.x == x && old.tile.size.w == width &&
             old.y <= start && old.y + old.tile.size.h >= end {
             s.sheets[slot].top = top + old.y
             return
@@ -72,8 +73,8 @@ priv fn show_sheet(doc: u64, mut window: ui.Window, mut pixels: Vec<u8>, mut s: 
     let y = if full.h <= s.area.h { 0.0 } else { (start - pad).max(0.0) }
     let bottom = if full.h <= s.area.h { full.h } else { (end + pad).min(full.h) }
     let size = ui.Size { w: width, h: bottom - y }
-    let tile = paint(doc, mut window, mut pixels, image, n, size, layout.scale, x, y, density)?
-    let sheet = Sheet { tile, full, x, y, top: top + y, density }
+    let tile = paint(doc, mut window, mut pixels, image, n, size, layout.scale, x, y, density, s.markup.active)?
+    let sheet = Sheet { tile, full, x, y, top: top + y, density, base: s.markup.active }
     if image.is_none() {
         s.sheets.push(sheet)
         s.sheets.swap(slot, s.sheets.len() - 1)

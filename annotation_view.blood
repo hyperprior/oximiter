@@ -37,12 +37,13 @@ priv fn page_view(s: Reader, sheet: Sheet, mut v: ui.View<Action>) {
     v.stack("sheet", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v =>
         v.image("page", size, sheet.tile.image)
         v.col("ink", ui.Box { h: .Fill }) { mut v =>
+            if s.markup.active { draw_markup(mut v, sheet, s.markup); return }
             for mark in s.state.highlights {
-                if location_page(mark.start) == sheet.tile.page { draw_mark(sheet, mut v, mark, ui.Color.srgb(255, 197, 0, 0.42)) }
+                if location_page(mark.start) == sheet.tile.page { draw_mark(sheet, mut v, mark, ui.Color.srgb(255, 48, 73, 0.30)) }
             }
             if s.search.loaded == sheet.tile.page {
                 for i in 0..(s.search.boxes.len() / 4) {
-                    let color = if i == s.search.index { ui.Color.srgb(255, 121, 28, 0.62) } else { ui.Color.srgb(39, 196, 183, 0.32) }
+                    let color = if i == s.search.index { ui.Color.srgb(255, 24, 49, 0.50) } else { ui.Color.srgb(255, 119, 136, 0.26) }
                     draw_rect(sheet, mut v, find_rect(s.search, i), color)
                 }
             }
@@ -64,20 +65,24 @@ priv fn page_view(s: Reader, sheet: Sheet, mut v: ui.View<Action>) {
 }
 
 priv fn annotation_bar(s: Reader, mut v: ui.View<Action>, panel: ui.StyleId) {
-    let action = v.style(ui.Style {
-        pad: ui.Insets.xy(9.0, 6.0), radius: 5.0, bg: .Some(ui.Color.srgb(47, 51, 55, 1.0)),
-        hover_bg: .Some(ui.Color.srgb(65, 69, 73, 1.0)),
-    })
-    let accent = v.style(ui.Style { color: .Some(ui.Color.srgb(249, 198, 125, 1.0)) })
+    let control = ui.Style {
+        pad: ui.Insets.xy(9.0, 6.0), radius: 5.0, bg: .Some(CONTROL),
+        color: .Some(PAPER), hover_bg: .Some(HOVER),
+    }
+    let action = v.style(control)
+    let primary = v.style(ui.Style { bg: .Some(CRIMSON), hover_bg: .Some(WINE), ..control })
+    let accent = v.style(ui.Style { color: .Some(SCARLET) })
     v.row("actions", ui.Box { h: .Fixed { pt: ACTION_BAR }, style: panel, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-        if s.exporting {
+        if s.markup.active {
+            markup_bar(mut v, s.markup, action, primary, accent)
+        } else if s.exporting {
             v.label_styled("Saving edited copy…", accent)
         } else if s.cut is .Some(cut) {
             let pages = if cut.first == cut.last { "page ${cut.first}" } else { "pages ${cut.first}–${cut.last}" }
             v.label_styled("Delete $pages? Original kept.", accent)
             v.space()
             v.button_styled("cancel", "Cancel", action, .Escape)
-            v.button_styled("saveCopy", "Save copy", action, .SaveCopy)
+            v.button_styled("saveCopy", "Save copy", primary, .SaveCopy)
         } else if s.deleting {
             v.label("Delete pages")
             v.field("range", "Page or range", s.page_range, ui.FieldSpec { h: .Fixed { pt: 30.0 } }, { move text => .EditRange(move text) })
@@ -102,45 +107,51 @@ priv fn annotation_bar(s: Reader, mut v: ui.View<Action>, panel: ui.StyleId) {
             v.label_styled(search_status(s.search, s.pages), accent)
             v.button_styled("prevMatch", "Previous", action, .Match(true))
             v.button_styled("nextMatch", "Next", action, .Match(false))
-            v.button_styled("done", "Done", action, .Escape)
+            v.button_styled("done", "Done", primary, .Escape)
         } else if s.naming {
             v.label("Bookmark page ${s.page}")
             v.field("name", "Bookmark name", s.name, ui.FieldSpec { h: .Fixed { pt: 30.0 } }, { move text => .EditName(move text) })
             v.on_key(.Enter, ui.Mods {}, .SaveBookmark)
             v.on_key(.Escape, ui.Mods {}, .Escape)
             v.button_styled("cancel", "Cancel", action, .Escape)
-            v.button_styled("save", "Save", action, .SaveBookmark)
+            v.button_styled("save", "Save", primary, .SaveBookmark)
         } else {
             v.button_styled("library", "Home", action, .Library)
             if !s.returns.is_empty() { v.button_styled("back", "Back", action, .Back) }
             let count = s.state.bookmarks.len() + s.state.highlights.len()
-            v.button_styled("marks", "Marks  $count", action, .Marks)
+            v.button_styled("marks", "Marks  $count", if s.marks { primary } else { action }, .Marks)
             v.button_styled("bookmark", "Bookmark", action, .NewBookmark)
             v.button_styled("find", "Find", action, .Find)
+            if s.selection.is_none() {
+                v.button_styled("markup", if v.width() >= 680.0 { "Draw & redact" } else { "Edit" }, action, .Markup)
+            }
             v.space()
             if !s.status.is_empty() { v.label_styled(s.status, accent) }
             if s.selection.is_some() {
                 v.button_styled("copy", "Copy", action, .CopyText)
-                v.button_styled("highlight", "Highlight", action, .HighlightText)
+                v.button_styled("highlight", "Highlight", primary, .HighlightText)
             } else {
-                if s.status.is_empty() && v.width() >= 760.0 { v.label("Drag to select text") }
+                if s.status.is_empty() && v.width() >= 900.0 { v.label("Drag to select text") }
                 if s.pages > 1 { v.button_styled("delete", "Delete pages…", action, .DeletePages) }
             }
         }
     }
 }
 
-priv fn excerpt(text: str) -> str {
-    let end = text.floor_char_boundary(std.num.min(20, text.len()))
-    let line = text[..end].clone()
+priv fn excerpt(text: str, query: str = "") -> str {
+    let hit = if query.is_empty() { 0u64 } else { std.text.find_fold_from(text, query, 0) ?? 0 }
+    let start = if hit > 12 { text.floor_char_boundary(hit - 4) } else { 0u64 }
+    let end = text.floor_char_boundary(std.num.min(start + 20, text.len()))
+    let line = text[start..end].clone()
     if line.contains("\n") { line = line.replace("\n", " ") }
+    if start > 0 { line = "…$line" }
     if end < text.len() { "$line…" } else { line }
 }
 
 priv fn mark_row(s: Reader, mut v: ui.View<Action>, row: ui.StyleId, record: str, text: str, visit: Action, note: str = "") {
     let danger = v.style(ui.Style {
-        radius: 4.0, pad: ui.Insets.xy(7.0, 4.0), color: .Some(ui.Color.srgb(255, 162, 144, 1.0)),
-        bg: .Some(ui.Color.srgb(60, 44, 45, 1.0)), hover_bg: .Some(ui.Color.srgb(98, 50, 49, 1.0)),
+        radius: 4.0, pad: ui.Insets.xy(7.0, 4.0), color: .Some(PAPER),
+        bg: .Some(WINE), hover_bg: .Some(CRIMSON),
     })
     v.col(record, ui.Box { style: row, gap: 6.0 }) { mut v =>
         if s.pending_remove == record {
@@ -161,10 +172,10 @@ priv fn mark_row(s: Reader, mut v: ui.View<Action>, row: ui.StyleId, record: str
             }
             if visit is .VisitHighlight(_) {
                 let link = v.style(ui.Style {
-                    color: .Some(ui.Color.srgb(249, 198, 125, 1.0)), radius: 4.0,
-                    pad: ui.Insets.xy(6.0, 4.0), hover_bg: .Some(ui.Color.srgb(66, 54, 40, 1.0)),
+                    color: .Some(SCARLET), radius: 4.0,
+                    pad: ui.Insets.xy(6.0, 4.0), hover_bg: .Some(WINE),
                 })
-                if !note.is_empty() { v.label(excerpt(note)) }
+                if !note.is_empty() { v.label(excerpt(note, s.mark_input)) }
                 v.button_styled("note", if note.is_empty() { "Add note" } else { "Edit note" }, link, .EditNote(record.clone()))
             }
         }
@@ -172,25 +183,58 @@ priv fn mark_row(s: Reader, mut v: ui.View<Action>, row: ui.StyleId, record: str
 }
 
 priv fn mark_list(s: Reader, mut v: ui.View<Action>, panel: ui.StyleId) {
-    let title = v.style(ui.Style { color: .Some(ui.Color.srgb(249, 198, 125, 1.0)), pad: ui.Insets.xy(0.0, 6.0) })
+    let title = v.style(ui.Style { color: .Some(SCARLET), pad: ui.Insets.xy(0.0, 6.0) })
     let row = v.style(ui.Style {
         clip_children: true, radius: 5.0, pad: ui.Insets.all(8.0),
-        bg: .Some(ui.Color.srgb(41, 44, 48, 1.0)), hover_bg: .Some(ui.Color.srgb(57, 61, 65, 1.0)),
+        bg: .Some(CONTROL), hover_bg: .Some(HOVER),
     })
-    v.scroll("marks", ui.Box { w: .Fixed { pt: MARKS_WIDTH }, h: .Fill, style: panel, gap: 6.0, pad: ui.Insets.all(10.0) }) { mut v =>
-        v.label_styled("Bookmarks", title)
-        if s.state.bookmarks.is_empty() { v.label("B  ·  Add a bookmark") }
-        for i in 0..s.state.bookmarks.len() {
-            let mark = s.state.bookmarks[i]
-            let n = location_page(mark.location)
-            mark_row(s, mut v, row, mark.record, "$n   ${excerpt(mark.label)}", .Go(n))
+    let control = ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 6.0), color: .Some(PAPER),
+        bg: .Some(CONTROL), hover_bg: .Some(HOVER) }
+    let button = v.style(control)
+    let export = v.style(ui.Style { bg: .Some(CRIMSON), hover_bg: .Some(WINE), ..control })
+    let q = mark_query(s.mark_input)
+    v.col("marks", ui.Box { w: .Fixed { pt: MARKS_WIDTH }, h: .Fill, style: panel, gap: 8.0, pad: ui.Insets.all(10.0) }) { mut v =>
+        if s.filtering_marks {
+            v.row("filter", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+                v.field("input", "Text or page:12", s.mark_input, ui.FieldSpec {}, { move text => .FilterMarks(move text) })
+                v.on_key(.Escape, ui.Mods {}, .Escape)
+                v.button_styled("clear", "×", button, .Escape)
+            }
+        } else {
+            v.button_box("search", "Search marks   /", .Fill, .Hug, button, .SearchMarks)
         }
-        v.label_styled("Highlights", title)
-        if s.state.highlights.is_empty() { v.label("Select text, then Shift H") }
-        for i in 0..s.state.highlights.len() {
-            let mark = s.state.highlights[i]
-            let n = location_page(mark.start)
-            mark_row(s, mut v, row, mark.record, "$n   ${excerpt(mark.quote)}", .VisitHighlight(i), mark.note)
+        // Hit testing can skip the scroll body when probing the export button.
+        let has_marks = s.state.bookmarks.any({ m => matches_mark(q, m.location, m.label) }) ||
+            s.state.highlights.any({ m => matches_mark(q, m.start, m.quote, m.note, m.end) })
+        v.scroll("results", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+            if !has_marks && !q.text.is_empty() { v.label("No matching marks"); return }
+            let bookmarks = false
+            let highlights = false
+            for mark in s.state.bookmarks {
+                if !matches_mark(q, mark.location, mark.label) { continue }
+                if !bookmarks { v.label_styled("Bookmarks", title); bookmarks = true }
+                let n = location_page(mark.location)
+                mark_row(s, mut v, row, mark.record, "$n   ${excerpt(mark.label, q.text)}", .Go(n))
+            }
+            if !bookmarks && q.text.is_empty() {
+                v.label_styled("Bookmarks", title)
+                v.label("B  ·  Add a bookmark")
+            }
+            for i in 0..s.state.highlights.len() {
+                let mark = s.state.highlights[i]
+                if !matches_mark(q, mark.start, mark.quote, mark.note, mark.end) { continue }
+                if !highlights { v.label_styled("Highlights", title); highlights = true }
+                let n = location_page(mark.start)
+                mark_row(s, mut v, row, mark.record, "$n   ${excerpt(mark.quote, q.text)}", .VisitHighlight(i), mark.note)
+            }
+            if !highlights && q.text.is_empty() {
+                v.label_styled("Highlights", title)
+                v.label("Select text, then Shift H")
+            }
+        }
+        if has_marks && !s.search.open {
+            let label = if q.text.is_empty() { "Export Markdown" } else { "Export matches (.md)" }
+            v.button_box("export", label, .Fill, .Hug, export, .ExportMarks)
         }
     }
 }

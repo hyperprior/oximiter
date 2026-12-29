@@ -1,0 +1,189 @@
+/// Oximiter — Totality. Native reader captures, with a 960 × 640 point window.
+namespace bloodshot.oximiter
+
+@derive(Copy)
+priv struct Film {}
+
+priv fn ramp(t: u64, start: u64, span: u64) -> f32 {
+    bloodshot.ramp(t, bloodshot.ms(start), bloodshot.ms(span))
+}
+
+priv fn glide(t: u64, start: u64, span: u64) -> f32 {
+    bloodshot.ease_at(.CubicInOut, ramp(t, start, span))
+}
+
+priv fn centered(x: f32, y: f32, w: f32, h: f32) -> ui.Rect {
+    ui.Rect.new(x - w * 0.5, y - h * 0.5, w, h)
+}
+
+priv fn titles(mut st: bloodshot.Stage, t: u64, end: bool) {
+    let u = bloodshot.ease_at(.ExpoOut, ramp(t, 0, 1160))
+    let drift = ramp(t, 0, 4000)
+    let size = 810.0 - 570.0 * u + 36.0 * drift
+    st.image_clipped(3u32, centered(480.0, 257.0 - 116.0 * u, size, size), st.canvas, 1.0, false)
+    let z = 0.68 + 0.29 * u + 0.055 * drift
+    st.image(4u32, centered(480.0, 271.0 + 46.0 * (1.0 - u), 817.0 * z, 205.0 * z), ramp(t, 45, 270))
+    let rise = bloodshot.ease_at(.QuartOut, ramp(t, 320, 660))
+    let w: f32 = if end { 345.0 } else { 274.0 }
+    st.image(if end { 6u32 } else { 5u32 }, centered(480.0, 383.0 - 14.0 * rise, w, 18.0), rise)
+}
+
+priv fn key(mut st: bloodshot.Stage, slot: u32, t: u64, hit: u64, x: f32 = 480.0, y: f32 = 467.0) {
+    let a = ramp(t, hit - 95, 95) - ramp(t, hit + 390, 180)
+    let z = 1.0 - 0.16 * (ramp(t, hit - 60, 60) - ramp(t, hit, 115))
+    st.image(slot, centered(x, y + 14.0 * (1.0 - a), 136.0 * z, 51.0 * z), a)
+}
+
+// Mount each insert in window coordinates, so the mouse stays locked to the glyphs
+// through the macro moves. The six typed prefixes are crops of the real Find field.
+priv fn reader(mut st: bloodshot.Stage, t: u64) {
+    let ms = t / 1000000
+    let enter = 1.0 - bloodshot.ease_at(.QuartOut, ramp(t, 2000, 850))
+    let find = glide(t, 6000, 810) - glide(t, 7770, 630)
+    let quote = glide(t, 9150, 850) - glide(t, 12600, 840)
+    let marks = glide(t, 14500, 820) - glide(t, 16500, 840)
+    let z = 0.752 + 0.14 * enter + 0.032 * ramp(t, 2000, 3800) + 1.61 * find + 1.16 * quote + 1.31 * marks
+    let x = 480.0 - 480.0 * z + 741.0 * find + 437.0 * quote + 579.0 * marks
+    let y = 270.0 - 320.0 * z - 641.0 * find + 42.0 * quote + 281.0 * marks
+    let win = ui.Rect.new(x, y, 960.0 * z, 640.0 * z)
+    let page = if ms < 3500 { 15u32 } else if ms < 4500 { 16u32 } else if ms < 5250 { 17u32 }
+        else if ms < 6500 { 18u32 } else if ms < 8000 { 19u32 } else if ms < 9500 { 20u32 }
+        else if ms < 11100 { 21u32 } else if ms < 12000 { 22u32 } else if ms < 13500 { 23u32 }
+        else if ms < 14500 { 24u32 } else if ms < 16500 { 25u32 } else { 26u32 }
+    st.image_clipped(page, win, st.canvas, 1.0, false)
+    if ms >= 7000 && ms < 8000 {
+        let n = std.num.min((ms - 7000) / 125, 5)
+        st.image_clipped(27u32 + n.to_u32(), ui.Rect.new(x + 48.0*z, y + 604.0*z, 152.0*z, 28.0*z), st.canvas, 1.0, false)
+    }
+    if ms >= 9500 && ms < 12000 {
+        let drag = glide(t, 10100, 1000)
+        let px = x + (89.0 + drag * 285.0) * z
+        let py = y + 309.0 * z
+        if drag > 0.0 && ms < 11100 {
+            st.image_clipped(22u32, win, ui.Rect.new(x + 87.0*z, py - 13.0*z, 287.0*z*drag, 27.0*z), 1.0, false)
+        }
+        st.image(13u32, centered(px, py, 42.0, 42.0), ramp(t, 9700, 200) - ramp(t, 11200, 200))
+    }
+    if ms >= 14500 && ms < 16800 {
+        let aim = glide(t, 15000, 1110)
+        let px = x + (291.0 - 204.0 * aim) * z
+        let py = y + (271.0 - 105.0 * aim) * z
+        let size = 32.0 - 5.0 * (ramp(t, 16400, 100) - ramp(t, 16500, 90))
+        st.image(12u32, ui.Rect.new(px, py, size, size), ramp(t, 14900, 220) - ramp(t, 16500, 170))
+    }
+    key(mut st, 7u32, t, 3500)
+    key(mut st, 11u32, t, 4500)
+    key(mut st, 11u32, t, 5250)
+    key(mut st, 8u32, t, 6500)
+    key(mut st, 9u32, t, 12000, 843.0, 291.0)
+    key(mut st, 11u32, t, 13500)
+    key(mut st, 10u32, t, 14500)
+}
+
+impl bloodshot.Painter for Film {
+    fn draw(_film: Film, sample: bloodshot.Sample, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = sample.t_ns
+        let root = v.open_stack("root", ui.Box { w: .Fill, h: .Fill })
+        let drift = bloodshot.secs(t)
+        st.image_clipped(1u32, ui.Rect.new(-96.0 + 3.0*drift, -50.0, 1080.0, 640.0), st.canvas, 1.0, false)
+        let outro = t >= bloodshot.ms(18000)
+        let local = if outro { t - bloodshot.ms(18000) } else { t }
+        let title = t < bloodshot.ms(2000) || outro
+        let h = if title { 405.0 + 22.0 * ramp(local, 0, 3800) } else { 335.0 }
+        st.image_clipped(2u32, ui.Rect.new(-274.0 + drift * 10.0, h, 1300.0, 325.0), st.canvas, 1.0, false)
+        if title { titles(mut st, local, outro) } else { reader(mut st, t) }
+        // The red ribbon crosses the lens, hiding the cut under its widest point.
+        let cut: u64 = if t < bloodshot.ms(10000) { 2000 } else { 18000 }
+        let wipe = ramp(t, cut - 225, 450)
+        if wipe > 0.0 && wipe < 1.0 {
+            st.image_clipped(14u32, ui.Rect.new(-1130.0 + wipe * 2090.0, 0.0, 1130.0, 540.0), st.canvas, 1.0, false)
+        }
+        v.end(move root)
+    }
+}
+
+priv fn scene(audio_on: bool) -> bloodshot.Scene<Film> needs { std.sys.Fs } fails { bloodshot.Error } {
+    let images: Vec<bloodshot.ImageSpec> = []
+    for file in [
+        "sky.jpg", "limb.png", "ring.png", "title.png", "sub.png", "url.png",
+        "key-pages.png", "key-find.png", "key-highlight.png", "key-marks.png", "key-right.png",
+        "pointer.png", "ibeam.png", "wipe.png",
+        "book.png", "read.png", "align2.png", "pass2.png", "search.png", "match.png",
+        "quote.png", "selected.png", "highlight.png", "next.png", "marks.png", "return.png",
+        "c.png", "co.png", "cor.png", "coro.png", "coron.png", "corona.png"
+    ] {
+        let slot = (images.len() + 1).to_u32()
+        images.push(bloodshot.ImageSpec { slot, path: "assets/oximiter/$file" })
+    }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Eclipse")
+    seq.seek(bloodshot.ms(2000)); let _ = seq.beat("Open")
+    seq.seek(bloodshot.ms(6500)); let _ = seq.beat("Find")
+    seq.seek(bloodshot.ms(9500)); let _ = seq.beat("Select")
+    seq.seek(bloodshot.ms(12000)); let _ = seq.beat("Highlight")
+    seq.seek(bloodshot.ms(14500)); let _ = seq.beat("Marks")
+    seq.seek(bloodshot.ms(16500)); let _ = seq.beat("Return")
+    seq.seek(bloodshot.ms(18000)); let _ = seq.beat("Oximiter")
+    seq.seek(bloodshot.ms(22000))
+    let clips: Vec<bloodshot.AudioClip> = []
+    if audio_on {
+        let wav = "target/oximiter.wav"
+        soundtrack(wav)?
+        clips.push(bloodshot.AudioClip.single(wav))
+    }
+    let cuts: Vec<u64> = []
+    for at in [2000u64, 3500, 4500, 5250, 6500, 8000, 9500, 11100, 12000, 13500, 14500, 16500, 18000] {
+        cuts.push(bloodshot.ms(at))
+    }
+    bloodshot.Scene<Film> {
+        title: "Oximiter", duration_ns: bloodshot.ms(22000), tl: seq.compile_timeline()?
+        rig: Film {}, spec: bloodshot.CanvasSpec.hd1080p60(), images: move images, cuts: move cuts, audio: move clips
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        let params = try { bloodshot.FilmParams.parse(std.os.args())? } catch { u => return cli.report(u) }
+        try {
+            params.apply_cli_overrides()?
+            let .Some(opts) = params.finish()? else { return 0u8 }
+            bloodshot.run_scene_cli(scene(opts.uses_audio())?, opts)
+        } catch { e => { std.sys.Stdio.eprintln(e.detail); 1u8 } }
+    }
+}
+
+// Eleven bars at 120 BPM. Leave the opening and closing eclipse clear of the kit.
+priv fn soundtrack(path: str) needs { std.sys.Fs } fails { bloodshot.Error } {
+    let duration = bloodshot.ms(22000)
+    let score = audio.Score.new(audio.Groove.straight(120.0), audio.Key.d_minor(), duration)
+    let kit = audio.Rack.braun_kit()
+    let bass = audio.Rack.warm_analog_sub()
+    let glass = audio.Rack.glass_fm_pluck()
+    score.drums(kit, .Kick, 2u32, 9u32, "x.....x...x..x..", "8.....5...7..4..")
+    score.drums(kit, .Rim, 3u32, 9u32, "....x.......x..x", "....5.......6..2")
+    score.drums(kit, .ClosedHat, 4u32, 9u32, "..x...x.x.x...xx", "..3...4.2.3...42")
+    for start in [2u32, 6u32] {
+        score.bass(bass, start, start + 1u32, "1~~~..1~~.5~.3~.", "7.....5...4..5..", 2, 12.0)
+        score.bass(bass, start + 2u32, start + 2u32, "6~~~..6~~.5~.3~.", "7.....6...4..5..", 1, 16.0)
+        score.bass(bass, start + 3u32, start + 3u32, "4~~...4...5~~~..", "7.....5...6.....", 2, 16.0)
+        score.pluck(glass, start, start + 1u32, "5..9..3....2..1.", "6..3..5....4..3.", 4)
+        score.pluck(glass, start + 2u32, start + 2u32, "3..8..5..6....3.", "5..3..4..4....2.", 4)
+        score.pluck(glass, start + 3u32, start + 3u32, "2..4..1...5.....", "4..3..5...5.....", 4)
+    }
+    score.pluck(glass, 10u32, 10u32, "1..5..9.8.......", "6..4..3.4.......", 4)
+    let mix = bloodshot.MixGraph.new(duration, 48000u32)
+    mix.add_music(score.bounce_raw(audio.KitBank.empty()), 0, 0, duration, -6.0)
+    for t in [0.25f64, 2.0, 8.0, 12.0, 18.0] { mix.foley.add_cinema_impact(t, 0.86, -10.0) }
+    for t in [2000u64, 8000, 12000, 18000] {
+        mix.foley.whoosh(bloodshot.ms(t - 310), 455.0, 210.0, 3400.0, -0.6, 0.6, .Tactile)
+    }
+    for t in [3500u64, 4500, 5250, 6500, 7000, 7125, 7250, 7375, 7500, 7625, 9500, 12000, 13500, 14500, 16500] {
+        mix.foley.key_press(bloodshot.ms(t), -0.12, .Accent)
+    }
+    mix.foley.whoosh(bloodshot.ms(10100), 890.0, 530.0, 1530.0, -0.6, 0.35, .Shimmer)
+    for t in [250u64, 12000, 16500, 18250] {
+        mix.foley.lock_hit(bloodshot.ms(t), 587.33, 0.1, .Tactile)
+        mix.foley.chime(bloodshot.ms(t + 125), 880.0, 1050.0, 0.08, 0.24, 0.09)
+    }
+    bloodshot.write_wav_i16(path, mix.bounce_report().buffer)?
+}

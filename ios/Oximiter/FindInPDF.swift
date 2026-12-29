@@ -48,6 +48,15 @@ private actor PDFScan {
         return pages
     }
 
+    func search(_ book: Recent.Entry, folder: FileAccess?, term: String,
+                publish: @MainActor @Sendable ([MatchPage], Bool) -> Void) async throws {
+        let file = FileAccess(try FileAccess.resolve(book, folder: folder))
+        guard try file.read(ReadingStore.identify) == book.id else { throw ReadingError("PDF changed.") }
+        try Task.checkCancellation()
+        let store = ReadingStore(file: file, folder: folder, id: book.id)
+        try await run(store: store, term: term, start: 0, pageCount: book.pages, publish: publish)
+    }
+
     func run(store: ReadingStore, term: String, start: Int, pageCount: Int,
              publish: @MainActor @Sendable ([MatchPage], Bool) -> Void) async throws {
         let cache = URL.cachesDirectory.appending(path: "Find-v1/\(store.id)", directoryHint: .isDirectory)
@@ -93,11 +102,117 @@ private actor PDFScan {
     }
 }
 
+struct LibraryMatch {
+    let book: Recent.Entry
+    let kind: String
+    let page: Int?
+    let detail: String
+    let pdfTerm: String
+}
+
+struct LibraryResults: View {
+    let folder: FileAccess?
+    let term: String
+    let open: (LibraryMatch) -> Void
+    @State private var hits: [LibraryMatch] = []
+    @State private var status = ""
+    @State private var unavailable = 0
+    @State private var badMarks = 0
+
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: 12) {
+            Text("All books").font(.title2.bold())
+            Text(status).foregroundStyle(.secondary)
+            if unavailable > 0 || badMarks > 0 {
+                Text("Could not search · PDFs: \(unavailable) · Annotation sets: \(badMarks)").font(.caption)
+            }
+            ForEach(hits.indices, id: \.self) { index in
+                let hit = hits[index]
+                Button { open(hit) } label: {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(hit.book.url.lastPathComponent).font(.headline)
+                        HStack {
+                            Text(hit.kind)
+                            if let page = hit.page { Text("Page \(page)") }
+                        }.foregroundStyle(Color.scarlet)
+                        Text(hit.detail).lineLimit(3).foregroundStyle(.secondary)
+                    }
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding()
+                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 12))
+                }.buttonStyle(.plain)
+            }
+        }
+        .task(id: term) { await search() }
+    }
+
+    private func search() async {
+        hits = []
+        unavailable = 0
+        badMarks = 0
+        status = "Searching…"
+        do {
+            try await Task.sleep(for: .milliseconds(180))
+            let books = try await ReadingStore.catalog(in: folder)
+            try Task.checkCancellation()
+            let pageOnly = term.lowercased().hasPrefix("page:")
+                && (Int(term.dropFirst(5).trimmingCharacters(in: .whitespaces)) ?? 0) > 0
+            if !pageOnly {
+                for book in books where book.url.lastPathComponent.localizedCaseInsensitiveContains(term) {
+                    hits.append(LibraryMatch(book: book, kind: "Title", page: nil,
+                                             detail: book.url.deletingLastPathComponent().lastPathComponent, pdfTerm: ""))
+                }
+            }
+            for book in books {
+                try Task.checkCancellation()
+                let marks = try? await ReadingStore.marks(in: folder, id: book.id, query: term)
+                try Task.checkCancellation()
+                guard let marks else { badMarks += 1; continue }
+                for mark in marks.bookmarks {
+                    hits.append(LibraryMatch(book: book, kind: "Bookmark", page: pageNumber(mark.location),
+                                             detail: mark.label, pdfTerm: ""))
+                }
+                for mark in marks.highlights {
+                    let note = mark.note.flatMap { $0.localizedCaseInsensitiveContains(term) ? $0 : nil }
+                    hits.append(LibraryMatch(book: book, kind: note == nil ? "Highlight" : "Note",
+                                             page: pageNumber(mark.start), detail: note ?? mark.quote, pdfTerm: ""))
+                }
+            }
+            if !pageOnly {
+                let scanner = PDFScan()
+                for (index, book) in books.enumerated() {
+                    try Task.checkCancellation()
+                    status = "Searching PDF \(index + 1) of \(books.count)…"
+                    let slot = hits.count
+                    do {
+                        try await scanner.search(book, folder: folder, term: term) { batch, _ in
+                            guard !Task.isCancelled, let first = batch.first, let last = batch.last else { return }
+                            let page = hits.count > slot ? hits[slot].page : first.index + 1
+                            let count = last.before + last.count
+                            let description = count == 1 ? "1 match" : "\(count) matches"
+                            let match = LibraryMatch(book: book, kind: "PDF", page: page,
+                                                     detail: "\(description) · Open in Find", pdfTerm: term)
+                            if hits.count > slot { hits[slot] = match } else { hits.append(match) }
+                        }
+                    } catch {
+                        try Task.checkCancellation()
+                        unavailable += 1
+                    }
+                }
+            }
+            try Task.checkCancellation()
+            status = hits.isEmpty ? "No matches" : "\(hits.count) results · \(books.count) books searched"
+        } catch {
+            if !Task.isCancelled { status = error.localizedDescription }
+        }
+    }
+}
+
 struct FindInPDF: View {
     let book: Book
     let close: () -> Void
     @FocusState private var focused: Bool
-    @State private var query = ""
+    @State var query = ""
     @State private var pages: [MatchPage] = []
     @State private var earlier = 0
     @State private var group = 0

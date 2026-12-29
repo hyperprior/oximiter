@@ -1,0 +1,45 @@
+namespace oximiter
+
+test "redactions use full page coordinates and reject empty or cross-page drags" {
+    let s = Reader { page: 2, pages: 4, markup: Markup { active: true } }
+    let sheet = Sheet { tile: Tile { page: 2 }, full: ui.Size { w: 800.0, h: 1200.0 }, x: 200.0, y: 300.0 }
+    let a = page_point(sheet, 400.0, 300.0)
+    let b = page_point(sheet, -500.0, 0.0)
+    let _ = markup_action(mut s, .Begin(a))
+    let _ = markup_action(mut s, .Finish(a))
+    let _ = markup_action(mut s, .Begin(a))
+    let _ = markup_action(mut s, .Finish(Point { page: 3, x: 0.4, y: 0.6 }))
+    assert s.markup.strokes.is_empty() && s.jobs.is_empty()
+    let _ = markup_action(mut s, .Begin(a))
+    let _ = markup_action(mut s, .Finish(b))
+    let encoded = pack_ink(s.markup.strokes)
+    assert encoded == [2.0, 0.0, 0.75, 0.5, 0.0, 0.25]
+    let _ = markup_action(mut s, .Escape)
+    assert s.markup.discard && !s.markup.saving
+    let _ = markup_action(mut s, .Escape)
+    let _ = markup_action(mut s, .ReviewInk)
+    let _ = markup_action(mut s, .UndoInk)
+    assert s.markup.review && !s.markup.saving && pack_ink(s.markup.strokes) == encoded
+    let _ = markup_action(mut s, .ApplyInk)
+    assert s.markup.saving
+}
+
+test "undo removes a freehand gesture together and keeps earlier marks" {
+    let s = Reader { page: 1, pages: 2, markup: Markup { active: true } }
+    let a = Point { page: 1, x: 0.2, y: 0.3 }
+    let b = Point { page: 1, x: 0.8, y: 0.3 }
+    let c = Point { page: 1, x: 0.4, y: 0.5 }
+    let _ = markup_action(mut s, .Tool(.Line))
+    let _ = markup_action(mut s, .Begin(a))
+    let _ = markup_action(mut s, .Finish(b))
+    let _ = markup_action(mut s, .Tool(.Pen))
+    let _ = markup_action(mut s, .Begin(a))
+    let _ = markup_action(mut s, .Extend(c))
+    let _ = markup_action(mut s, .Finish(b))
+    assert pack_ink(s.markup.strokes) == [1.0, 2.0, 0.2, 0.3, 0.8, 0.3, 1.0, 1.0, 0.2, 0.3, 0.4, 0.5, 1.0, 1.0, 0.4, 0.5, 0.8, 0.3]
+    let _ = markup_action(mut s, .UndoInk)
+    assert pack_ink(s.markup.strokes) == [1.0, 2.0, 0.2, 0.3, 0.8, 0.3]
+    let _ = markup_action(mut s, .Escape)
+    let _ = markup_action(mut s, .DiscardInk)
+    assert !s.markup.active && s.markup.strokes.is_empty() && !s.markup.saving
+}

@@ -15,7 +15,7 @@ priv fn valid_id(id: [u8]) -> bool {
     true
 }
 
-// Every installation publishes just its own bounded list, never a shared
+// Every installation publishes just its own catalog, never a shared
 // read-modify-write file. The writer token stays beside the local history.
 priv fn publish_books(root: str, history: str, books: Vec<Recent>)
     needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {

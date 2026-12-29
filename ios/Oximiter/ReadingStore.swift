@@ -13,7 +13,7 @@ func pageNumber(_ location: String?) -> Int? {
     return page
 }
 
-struct Bookmark: Decodable {
+struct Bookmark: Codable {
     let location: String
     let label: String
     let record: String
@@ -23,7 +23,7 @@ struct HighlightRect: Codable {
     let x, y, w, h: CGFloat
 }
 
-struct Highlight: Decodable, Identifiable {
+struct Highlight: Codable, Identifiable {
     let start, end, quote: String
     let note: String?
     let rects: [HighlightRect]?
@@ -31,10 +31,28 @@ struct Highlight: Decodable, Identifiable {
     var id: String { record }
 }
 
-struct ReadingState: Decodable {
+struct ReadingState: Codable {
     let position: String?
     var bookmarks: [Bookmark]
     var highlights: [Highlight]
+
+    func matching(_ query: String) -> ReadingState {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !text.isEmpty else { return self }
+        let prefix = text.hasPrefix("page:")
+        let number = Int(prefix ? String(text.dropFirst(5)).trimmingCharacters(in: .whitespaces) : text)
+        func matches(_ location: String, _ value: String, end: String? = nil, note: String? = nil) -> Bool {
+            if let number, number > 0 {
+                if let first = pageNumber(location), first <= number,
+                   number <= max(first, pageNumber(end) ?? first) { return true }
+                if prefix { return false }
+            }
+            return value.lowercased().contains(text) || note?.lowercased().contains(text) == true
+        }
+        return ReadingState(position: position,
+                            bookmarks: bookmarks.filter { matches($0.location, $0.label) },
+                            highlights: highlights.filter { matches($0.start, $0.quote, end: $0.end, note: $0.note) })
+    }
 }
 
 struct ReadingStats: Decodable {
@@ -54,9 +72,10 @@ struct ReadingReport: Decodable {
 }
 
 struct Recent: Decodable, Identifiable {
-    struct Entry: Decodable {
+    struct Entry: Decodable, Identifiable, Sendable {
         let path, id: String
         let pages: Int
+        var url: URL { URL(fileURLWithPath: path) }
     }
     let book: Entry
     let page: Int
@@ -124,7 +143,7 @@ final class FileAccess: Sendable {
         UserDefaults.standard.set(data, forKey: "pdf.\(id)")
     }
 
-    static func resolve(_ item: Recent, folder: FileAccess?) throws -> URL {
+    static func resolve(_ item: Recent.Entry, folder: FileAccess?) throws -> URL {
         if folder?.containsBook(item.url) == true {
             return item.url
         }
@@ -147,7 +166,7 @@ struct ReadingStore: Sendable {
     typealias OpenCompletion = @MainActor @Sendable (Result<(ReadingStore, ReadingState), Error>) -> Void
 
     // identify reads only the supplied PDF, not the reading database.
-    private static func identify(_ url: URL) throws -> String {
+    static func identify(_ url: URL) throws -> String {
         let data = try Connection(local, shared: false).request(["identify", url.path(percentEncoded: false)])
         return String(decoding: data, as: UTF8.self)
     }
@@ -239,6 +258,22 @@ struct ReadingStore: Sendable {
         }, completion: completion)
     }
 
+    static func catalog(in folder: FileAccess?) async throws -> [Recent.Entry] {
+        try await withCheckedThrowingContinuation { continuation in
+            perform(folder, writing: false, operation: { db in
+                try JSONDecoder().decode([Recent.Entry].self, from: db.request(["catalog", history, db.mode]))
+            }, completion: { continuation.resume(with: $0) })
+        }
+    }
+
+    static func marks(in folder: FileAccess?, id: String, query: String) async throws -> ReadingState {
+        try await withCheckedThrowingContinuation { continuation in
+            perform(folder, writing: false, operation: { db in
+                try JSONDecoder().decode(ReadingState.self, from: db.request(["document", "show", id, query]))
+            }, completion: { continuation.resume(with: $0) })
+        }
+    }
+
     static func recent(in folder: FileAccess?,
                        completion: @escaping @MainActor (Result<([Recent], ReadingStats?), Error>) -> Void) {
         perform(folder, writing: false, operation: { db in
@@ -279,6 +314,15 @@ struct ReadingStore: Sendable {
                 try db.request(["document", edit[0], id] + Array(edit.dropFirst()))
             }
             return try db.state(id)
+        }, completion: completion)
+    }
+
+    func markdown(_ marks: ReadingState, completion: @escaping @MainActor (Result<Data, Error>) -> Void) {
+        Self.enqueue(operation: {
+            let json = try JSONEncoder().encode(marks)
+            return try Connection(Self.local, shared: false).request([
+                "format-marks", file.url.lastPathComponent, String(decoding: json, as: UTF8.self)
+            ])
         }, completion: completion)
     }
 
@@ -349,7 +393,8 @@ private struct Connection {
     @discardableResult
     func request(_ argv: [String]) throws -> Data {
         let input = try JSONEncoder().encode(argv)
-        let reading = argv[0] == "shelf" || argv[0] == "report" || (argv[0] == "document" && argv[1] == "show")
+        let reading = argv[0] == "shelf" || argv[0] == "catalog" || argv[0] == "report" || argv[0] == "format-marks"
+            || (argv[0] == "document" && argv[1] == "show")
         var output = Data(count: reading ? 4096 : 64)
         while true {
             let size = database.withUnsafeBytes { db in

@@ -3,7 +3,10 @@ namespace oximiter
 priv fn draw_library(s: Library, mut v: ui.View<LibraryAction>) {
     let plain = ui.Mods {}
     v.key(.Char { ch: 'q' }, ui.Mods { cmd: true }, .Quit)
-    if s.browsing {
+    if s.find.open {
+        v.key(.Escape, plain, .Back)
+        if !s.find.hits.is_empty() { v.key(.Enter, plain, .Result(0)) }
+    } else if s.browsing {
         v.key(.Escape, plain, .Back)
         v.key(.Enter, plain, .Submit)
     } else if s.stats_open {
@@ -16,37 +19,37 @@ priv fn draw_library(s: Library, mut v: ui.View<LibraryAction>) {
         v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .Browse)
         v.key(.Char { ch: 'r' }, plain, .Refresh)
         v.key(.Char { ch: 's' }, plain, .Stats)
+        v.key(.Char { ch: '/' }, plain, .Search)
+        v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .Search)
         v.key(.Enter, plain, if s.visible.is_empty() { .Browse } else { .Resume(s.visible[0]) })
         for i in 0..std.num.min(s.visible.len(), 9) {
             v.key(.Char { ch: '1' + i.to_u32() }, plain, .Resume(s.visible[i]))
         }
     }
-    let accent = ui.Color.srgb(249, 198, 125, 1.0)
-    let canvas = v.style(ui.Style { bg: .Some(ui.Color.srgb(24, 26, 28, 1.0)) })
-    let bar = v.style(ui.Style { bg: .Some(ui.Color.srgb(34, 37, 40, 1.0)) })
-    let muted = v.style(ui.Style { color: .Some(ui.Color.srgb(168, 175, 180, 1.0)), font: ui.Font { size_pt: 12.0 } })
+    let canvas = v.style(ui.Style { bg: .Some(CANVAS) })
+    let bar = v.style(ui.Style { bg: .Some(PANEL) })
+    let brand = v.style(ui.Style { color: .Some(SCARLET), font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 16.0 } })
+    let muted = v.style(ui.Style { color: .Some(MUTED), font: ui.Font { size_pt: 12.0 } })
     let heading = v.style(ui.Style { font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 22.0 } })
     let title = v.style(ui.Style { font: ui.Font { face: ui.FACE_SEMIBOLD, size_pt: 15.0 } })
-    let ink = v.style(ui.Style { color: .Some(accent), font: ui.Font { face: ui.FACE_MEDIUM, tabular_digits: true } })
+    let ink = v.style(ui.Style { color: .Some(SCARLET), font: ui.Font { face: ui.FACE_MEDIUM, tabular_digits: true } })
     let button = v.style(ui.Style {
-        pad: ui.Insets.xy(14.0, 8.0), radius: 6.0, bg: .Some(ui.Color.srgb(66, 54, 40, 1.0)),
-        color: .Some(accent), hover_bg: .Some(ui.Color.srgb(88, 70, 46, 1.0)),
+        pad: ui.Insets.xy(14.0, 8.0), radius: 6.0, bg: .Some(CRIMSON),
+        color: .Some(PAPER), hover_bg: .Some(WINE), font: ui.Font { face: ui.FACE_MEDIUM },
     })
-    let secondary = v.style(ui.Style { bg: .Some(ui.Color.srgb(47, 51, 55, 1.0)), color: .Some(ui.Color.srgb(224, 227, 229, 1.0)),
-        pad: ui.Insets.xy(12.0, 7.0), radius: 6.0, hover_bg: .Some(ui.Color.srgb(65, 69, 73, 1.0)) })
-    let row = v.style(ui.Style {
-        radius: 8.0, clip_children: true, bg: .Some(ui.Color.srgb(35, 38, 41, 1.0)),
-        hover_bg: .Some(ui.Color.srgb(47, 51, 55, 1.0)),
-    })
+    let secondary = v.style(ui.Style { bg: .Some(CONTROL), color: .Some(PAPER),
+        pad: ui.Insets.xy(12.0, 7.0), radius: 6.0, hover_bg: .Some(HOVER) })
+    let row = v.style(ui.Style { radius: 8.0, clip_children: true, bg: .Some(CARD), hover_bg: .Some(CONTROL) })
     let clip = v.style(ui.Style { clip_children: true })
     let margin = ((v.width() - 760.0) * 0.5).max(22.0)
     let left = if std.os.target() == .MacOs { 84.0 } else { 22.0 }
     v.col("library", ui.Box { h: .Fill, style: canvas }) { mut v =>
         v.row("bar", ui.Box { h: .Fixed { pt: TOOLBAR }, style: bar, align: .Center, gap: 10.0, pad: ui.Insets { left, right: 22.0 } }) { mut v =>
-            v.label_styled("Oximiter", title)
+            v.label_styled("Oximiter", brand)
             v.space()
-            if s.browsing || s.stats_open { v.button_styled("back", "Recent books", button, .Back) }
+            if s.browsing || s.stats_open || s.find.open { v.button_styled("back", "Recent books", button, .Back) }
             else {
+                v.button_styled("search", "Search library   /", secondary, .Search)
                 v.button_styled("stats", "Stats", secondary, .Stats)
                 v.button_styled("browse", "Open PDF…", button, .Browse)
             }
@@ -55,7 +58,42 @@ priv fn draw_library(s: Library, mut v: ui.View<LibraryAction>) {
             if !s.error.is_empty() {
                 v.row("error", ui.Box { h: .Fixed { pt: 22.0 }, style: clip }) { mut v => v.label_styled(s.error, ink) }
             }
-            if s.stats_open {
+            if s.find.open {
+                let f = s.find
+                v.row("search", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                    v.label_styled("All books", heading)
+                    v.field("query", "Search titles, marks and PDF text", f.input, ui.FieldSpec {}, { move t => .Query(move t) })
+                    v.on_key(.Escape, plain, .Back)
+                    if !f.hits.is_empty() { v.on_key(.Enter, plain, .Result(0)) }
+                }
+                if f.input.trim().is_empty() {
+                    v.label_styled("Includes finished books. Use page:12 to find marks on a specific page.", muted)
+                } else if library_busy(f) {
+                    v.label_styled("Searching…   ${f.scanned} / ${f.books.len()} books", ink)
+                } else if s.error.is_empty() {
+                    v.label_styled(if f.hits.is_empty() { "No matches" } else { "${f.hits.len()} results   ·   ${f.books.len()} books searched" }, muted)
+                }
+                if f.unavailable > 0 || f.bad_marks > 0 {
+                    v.label_styled("Could not search   ·   PDFs: ${f.unavailable}   ·   Annotation sets: ${f.bad_marks}", muted)
+                }
+                v.scroll("matches", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+                    for i in 0..f.hits.len() {
+                        let hit = f.hits[i]
+                        let name = std.path.file_name(hit.path) ?? hit.path.clone()
+                        let detail = if hit.source == "PDF" { if hit.count == 1 { "1 match   ·   Open in Find" } else { "${hit.count} matches   ·   Open in Find" } }
+                            else if hit.source == "Title" { std.path.parent(hit.path) ?? "" } else { hit.preview.clone() }
+                        v.row("hit$i", ui.Box { style: row, h: .Fixed { pt: 64.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                            v.on_click(.Result(i))
+                            v.text_box("source", hit.source, .Fixed { pt: 82.0 }, .Hug, ink)
+                            v.col("book", ui.Box { gap: 5.0, style: clip }) { mut v =>
+                                v.label_styled(name, title)
+                                v.label_styled(detail, muted)
+                            }
+                            if hit.page != 0 { v.label_styled("Page ${hit.page}", ink) }
+                        }
+                    }
+                }
+            } else if s.stats_open {
                 if s.report is .Some(report) { draw_report(report, mut v, heading, title, muted, button) }
             } else if s.browsing {
                 v.row("location", ui.Box { align: .Center, gap: 8.0 }) { mut v =>

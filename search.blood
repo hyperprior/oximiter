@@ -32,13 +32,17 @@ priv struct Search {
     pending: i64 = 0,
 }
 
-priv fn edit_query(mut s: Reader, move text: str) {
-    let term = text.trim()
+priv fn search_bytes(term: str) -> std.bytes.Bytes {
     let bytes = std.bytes.Bytes.with_capacity(term.len() + 1)
     if !term.is_empty() {
         bytes.push_str(term)
         bytes.push_byte(0)
     }
+    move bytes
+}
+
+priv fn edit_query(mut s: Reader, move text: str) {
+    let bytes = search_bytes(text.trim())
     s.search = Search { open: true, query: move text, term: move bytes, start: s.page }
 }
 

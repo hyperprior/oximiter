@@ -1,5 +1,6 @@
 #include <stddef.h>
 #include <stdint.h>
+#include "../../ocr.h"
 
 // bridge.blood: UTF-8 byte slices, without terminators. A result larger than
 // outputLen reports the required capacity and leaves the buffer untouched.

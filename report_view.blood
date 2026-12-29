@@ -10,12 +10,11 @@ priv fn stat_value(mut v: ui.View<LibraryAction>, key: str, label: str, count: u
 
 priv fn draw_report(report: ReadingReport, mut v: ui.View<LibraryAction>, heading: ui.StyleId,
     title: ui.StyleId, muted: ui.StyleId, button: ui.StyleId) {
-    let accent = ui.Color.srgb(249, 198, 125, 1.0)
-    let value = v.style(ui.Style { color: .Some(accent), font: ui.Font { tabular_digits: true, size_pt: 22.0, face: ui.FACE_SEMIBOLD } })
-    let tile = v.style(ui.Style { radius: 9.0, bg: .Some(ui.Color.srgb(35, 38, 41, 1.0)) })
+    let value = v.style(ui.Style { color: .Some(SCARLET), font: ui.Font { tabular_digits: true, size_pt: 22.0, face: ui.FACE_SEMIBOLD } })
+    let tile = v.style(ui.Style { radius: 9.0, bg: .Some(CARD) })
     let panel = ui.Box { style: tile, pad: ui.Insets.xy(16.0, 14.0), gap: 12.0 }
-    let bar = v.style(ui.Style { radius: 3.0, bg: .Some(accent) })
-    let base = v.style(ui.Style { radius: 1.0, bg: .Some(ui.Color.srgb(85, 90, 96, 1.0)) })
+    let bar = v.style(ui.Style { radius: 3.0, bg: .Some(SCARLET) })
+    let base = v.style(ui.Style { radius: 1.0, bg: .Some(HOVER) })
     let peak = 1u64
     for day in report.daily { peak = std.num.max(peak, day.pages) }
     v.scroll("stats", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>

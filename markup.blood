@@ -1,0 +1,147 @@
+namespace oximiter
+
+@derive(Copy, Eq)
+priv enum InkTool { Redact, Pen, Line, Box }
+
+@derive(Copy, Eq)
+priv enum CopyText { OCR, Original, ImageOnly }
+
+priv struct Stroke {
+    tool: InkTool,
+    points: Vec<Point>,
+}
+
+priv struct Markup {
+    active: bool = false,
+    tool: InkTool = .Redact,
+    strokes: Vec<Stroke> = [],
+    draft: Vec<Point> = [],
+    review: bool = false,
+    text_layer: CopyText = .OCR,
+    discard: bool = false,
+    saving: bool = false,
+    error: str = "",
+}
+
+priv fn set_markup(mut s: Reader, active: bool) {
+    s.markup = Markup { active }
+    s.dirty = true
+    s.thumbs_dirty = true
+    for i in 0..s.thumbs.len() { s.thumbs[i].page = 0 }
+}
+
+priv fn markup_motion(mut s: Reader, p: Point, released: bool) {
+    let .Some(first) = s.drag else { return }
+    if p.page != first.page {
+        if released { s.drag = .None; s.markup.draft.clear() }
+        return
+    }
+    let tool = s.markup.tool
+    let n = s.markup.draft.len()
+    if n == 1 { s.markup.draft.push(p) }
+    else if tool == .Pen {
+        let last = s.markup.draft[n - 1]
+        if last.x != p.x || last.y != p.y { s.markup.draft.push(p) }
+    } else { s.markup.draft[1] = p }
+    if !released { return }
+    s.drag = .None
+    let points = std.mem.replace(mut s.markup.draft, [])
+    if tool == .Pen || (first.x != p.x && first.y != p.y) || (tool == .Line && (first.x != p.x || first.y != p.y)) {
+        s.markup.strokes.push(Stroke { tool, points })
+    }
+}
+
+priv fn markup_action(mut s: Reader, action: Action) -> bool {
+    if s.markup.saving { return true }
+    if action is .Next | .Previous | .Go(_) | .Scroll(_) | .Pan(_, _) | .FitPage | .FitWidth |
+        .Zoom(_) | .Rail | .ScrollPages(_) | .GrabPages(_) | .DragPages(_) | .ReleasePages | .Jump | .Digit(_) |
+        .Confirm | .Start | .End { return s.drag.is_some() || s.markup.discard || !s.markup.error.is_empty() }
+    if s.markup.review || s.markup.discard || !s.markup.error.is_empty() {
+        if action is .Escape { s.markup.review = false; s.markup.discard = false; s.markup.error = "" }
+        else if action is .CycleTextLayer && s.markup.review {
+            s.markup.text_layer = match s.markup.text_layer {
+                .OCR => .Original, .Original => .ImageOnly, .ImageOnly => .OCR,
+            }
+        }
+        else if action is .ApplyInk && s.markup.review { s.markup.saving = true }
+        else if action is .DiscardInk && s.markup.discard { set_markup(mut s, false) }
+        return true
+    }
+    match action {
+        .Begin(p) => {
+            s.drag = .Some(p)
+            s.markup.draft.clear()
+            s.markup.draft.push(p)
+        },
+        .Extend(p) => markup_motion(mut s, p, false),
+        .Finish(p) => markup_motion(mut s, p, true),
+        .CancelSelection => { s.drag = .None; s.markup.draft.clear() },
+        .Escape | .Library | .Quit => {
+            if s.drag.is_some() { s.drag = .None; s.markup.draft.clear() }
+            else if s.markup.strokes.is_empty() { set_markup(mut s, false) }
+            else { s.markup.discard = true }
+        },
+        .Tool(tool) => { if s.drag.is_none() { s.markup.tool = tool } },
+        .UndoInk => {
+            if s.drag.is_none() && s.markup.strokes.try_pop() is .Some(stroke) {
+                if stroke.points[0].page != s.page { go(mut s, stroke.points[0].page) }
+            }
+        },
+        .ReviewInk => { if s.drag.is_none() && !s.markup.strokes.is_empty() { s.markup.review = true } },
+        _ => {},
+    }
+    true
+}
+
+// Native export accepts page, tool and two endpoints per segment. Only
+// geometry crosses this boundary, never quotes or the user's reading notes.
+priv fn pack_ink(strokes: Vec<Stroke>) -> Vec<f32> {
+    let segments: Vec<f32> = []
+    for stroke in strokes {
+        let code: f32 = match stroke.tool { .Redact => 0.0, .Pen => 1.0, .Line => 2.0, .Box => 3.0 }
+        for i in 1..stroke.points.len() {
+            let a = stroke.points[i - 1]
+            let b = stroke.points[i]
+            segments.push(a.page.to_f32())
+            segments.push(code)
+            segments.push(a.x)
+            segments.push(a.y)
+            segments.push(b.x)
+            segments.push(b.y)
+        }
+    }
+    move segments
+}
+
+priv fn save_markup(path: str, id: str, doc: u64, strokes: Vec<Stroke>, text_layer: CopyText) -> str
+    needs { std.sys.Fs, std.sys.Clock, Pdf } fails { std.sys.IoError, Problem } {
+    let pages = Pdf.count(doc)
+    if strokes.is_empty() || pages > 16777216 { fail Problem { message: "Invalid markup" } }
+    let source = std.path.resolve(path)?
+    if document_id(source)? != id { fail Problem { message: "PDF changed. Reopen before editing." } }
+    let folder = std.path.parent(source) ?? "/"
+    let staged = std.path.join(folder, ".oximiter-${std.sys.Clock.now()}.tmp")
+    let out = std.sys.Fs.open(staged, .ReadWriteCreateNew)?
+    defer { let _ = std.sys.Fs.remove(staged) ?? () }
+    defer std.sys.Fs.close_quiet(move out)
+    let segments = pack_ink(strokes)
+    let mode: i32 = match text_layer { .ImageOnly => 0, .OCR => 1, .Original => 2 }
+    let result = Pdf.flatten(doc, out.borrow().raw_fd(), segments.view_of(), mode)
+    if result == -2 { fail Problem { message: "Could not map PDF text. Try OCR or image only." } }
+    if result == -1 {
+        let message = if std.os.target() == .MacOs { "Text recognition failed. Try image only." }
+            else { "OCR failed. Install Tesseract + English data or change text mode." }
+        fail Problem { message }
+    }
+    if result != 1 {
+        fail Problem { message: "Could not flatten this PDF. No copy saved." }
+    }
+    let check = Pdf.open(out.borrow().raw_fd(), std.sys.Fs.stat_fd(out)?.len)
+    if check == 0 { fail Problem { message: "Unreadable copy. Not saved." } }
+    defer Pdf.close(check)
+    if Pdf.count(check) != pages || document_id(source)? != id {
+        fail Problem { message: "PDF changed. No copy saved." }
+    }
+    let label = if strokes.any({ stroke => stroke.tool == .Redact }) { "redacted" } else { "annotated" }
+    publish_copy(staged, source, label)?
+}

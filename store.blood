@@ -204,7 +204,7 @@ priv fn request(root: str, args: Vec<str>, by_id: bool = false) -> str needs { s
     if !root.starts_with("/") { fail Problem { message: "expected an absolute database directory" } }
     if args.is_empty() { fail Problem { message: USAGE } }
     let count: u64 = match args[0] {
-        "show" => 2,
+        "show" | "markdown" => if args.len() == 3 { 3 } else { 2 },
         "position" | "remove" => 3,
         "bookmark" | "note" => 4,
         "highlight" => if args.len() == 6 { 6 } else { 5 },
@@ -212,12 +212,22 @@ priv fn request(root: str, args: Vec<str>, by_id: bool = false) -> str needs { s
     }
     if args.len() != count { fail Problem { message: USAGE } }
     for i in 0..args.len() {
+        if i == 2 && (args[0] == "show" || args[0] == "markdown") { continue }
         if args[i].is_empty() && !(args[0] == "note" && i == 3) { fail Problem { message: "empty argument" } }
     }
     if by_id && !valid_id(args[1]) { fail Problem { message: "invalid document ID" } }
     let id = if by_id { args[1].clone() } else { document_id(args[1])? }
     let dir = std.path.join(root, "v1/$id")
-    if args[0] == "show" { return std.json.encode(load_state(dir)?) }
+    if args[0] == "show" || args[0] == "markdown" {
+        let state = load_state(dir)?
+        let query = mark_query(if args.len() == 3 { args[2] } else { "" })
+        if args[0] == "markdown" {
+            let title = if by_id { "Document" } else { std.path.file_name(args[1]) ?? "Document" }
+            return marks_markdown(state, title, query)
+        }
+        filter_marks(mut state, query)
+        return std.json.encode(state)
+    }
     if args[0] == "note" {
         save_note(dir, args[2], args[3])?
         return ""

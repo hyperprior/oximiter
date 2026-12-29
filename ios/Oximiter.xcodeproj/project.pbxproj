@@ -14,6 +14,8 @@
 		A10000000000000000000006 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000006; };
 		A10000000000000000000007 /* liboximiter.a in Frameworks */ = {isa = PBXBuildFile; fileRef = B10000000000000000000007; };
 		A10000000000000000000008 /* FindInPDF.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000D; };
+		A10000000000000000000009 /* MarkupEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000E; };
+		A1000000000000000000000A /* ocr.m in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000000F; settings = {COMPILER_FLAGS = "-fobjc-arc"; }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -30,6 +32,8 @@
 		B1000000000000000000000B /* build-core.sh */ = {isa = PBXFileReference; lastKnownFileType = text.script.sh; path = "build-core.sh"; sourceTree = "<group>"; };
 		B1000000000000000000000C /* Oximiter.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Oximiter.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B1000000000000000000000D /* FindInPDF.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FindInPDF.swift; sourceTree = "<group>"; };
+		B1000000000000000000000E /* MarkupEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkupEditor.swift; sourceTree = "<group>"; };
+		B1000000000000000000000F /* ocr.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = ../ocr.m; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -39,6 +43,7 @@
 				C10000000000000000000002 /* Oximiter */,
 				B1000000000000000000000A /* Oximiter.xcconfig */,
 				B1000000000000000000000B /* build-core.sh */,
+				B1000000000000000000000F /* ocr.m */,
 				C10000000000000000000003 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -51,6 +56,7 @@
 				B10000000000000000000003 /* PDFCanvas.swift */,
 				B10000000000000000000004 /* ReadingStore.swift */,
 				B1000000000000000000000D /* FindInPDF.swift */,
+				B1000000000000000000000E /* MarkupEditor.swift */,
 				B10000000000000000000009 /* Bridge.h */,
 				B10000000000000000000005 /* Assets.xcassets */,
 				B10000000000000000000008 /* Info.plist */,
@@ -136,6 +142,8 @@
 				A10000000000000000000003 /* PDFCanvas.swift in Sources */,
 				A10000000000000000000004 /* ReadingStore.swift in Sources */,
 				A10000000000000000000008 /* FindInPDF.swift in Sources */,
+				A10000000000000000000009 /* MarkupEditor.swift in Sources */,
+				A1000000000000000000000A /* ocr.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

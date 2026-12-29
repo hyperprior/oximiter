@@ -1,0 +1,141 @@
+namespace oximiter
+
+// A bare number also searches the text. page:N restricts the search to that page.
+priv struct MarkQuery {
+    text: str,
+    page: u64,
+    page_only: bool,
+}
+
+priv fn mark_query(input: str) -> MarkQuery {
+    let text = std.text.lower(input.trim())
+    let prefix = text.starts_with("page:")
+    let page = std.num.parse_u64(if prefix { text[5..].trim() } else { text }) ?? 0
+    MarkQuery { text, page, page_only: prefix && page > 0 }
+}
+
+priv fn matches_text(text: str, query: str) -> bool {
+    let hit: Option<u64> = try std.text.find_fold_from(text, query, 0)
+    if hit.is_some() { return true }
+    !std.text.is_ascii(text) && std.text.lower(text).contains(query)
+}
+
+priv fn matches_mark(q: MarkQuery, location: str, text: str, note: str = "", end: str = "") -> bool {
+    if q.text.is_empty() { return true }
+    if q.page != 0 {
+        let first = location_page(location)
+        if first == q.page || (first > 0 && first < q.page && location_page(end) >= q.page) { return true }
+        if q.page_only { return false }
+    }
+    matches_text(text, q.text) || (!note.is_empty() && matches_text(note, q.text))
+}
+
+priv fn filter_marks(mut state: ReadingState, q: MarkQuery) {
+    if q.text.is_empty() { return }
+    state.bookmarks.retain({ m => matches_mark(q, m.location, m.label) })
+    state.highlights.retain({ m => matches_mark(q, m.start, m.quote, m.note, m.end) })
+}
+
+// Escape document text, not the formatting we add. Prefix every quoted line,
+// including blank ones, so a paragraph break cannot escape the block quote.
+priv fn markdown_text(mut out: std.text.Builder, text: str, newline: str) {
+    let from = 0u64
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let line = b == 10 || b == 13
+        let escape = match b {
+            92 | 96 | 42 | 95 | 91 | 93 | 60 | 62 | 35 | 124 | 126 | 38 => true,
+            45 | 43 | 61 => i == from,
+            _ => false,
+        }
+        if !line && !escape { continue }
+        out.push_str(text[from..i])
+        if line {
+            if b != 10 || i == 0 || text.byte(i - 1) != 13 { out.push_str(newline) }
+            from = i + 1
+        } else {
+            out.push_str("\\")
+            from = i
+        }
+    }
+    out.push_str(text[from..])
+}
+
+@derive(Copy)
+priv struct MarkRef { page: u64, highlight: bool, index: u64 }
+
+priv fn mark_heading(mut out: std.text.Builder, start: str, end: str = "") {
+    out.push_str("\n\n## ")
+    let page = location_page(start)
+    let last = location_page(end)
+    if page == 0 { markdown_text(mut out, start, " ") }
+    else if last > page { out.push_str("Pages $page–$last") }
+    else { out.push_str("Page $page") }
+}
+
+priv fn marks_markdown(state: ReadingState, title: str, q: MarkQuery) -> str {
+    // Keep the reader's indices intact. Directory enumeration order can differ
+    // across synced devices, so break page ties by type and immutable record.
+    let entries: Vec<MarkRef> = []
+    for i in 0..state.bookmarks.len() {
+        let m = state.bookmarks[i]
+        if matches_mark(q, m.location, m.label) {
+            entries.push(MarkRef { page: location_page(m.location), highlight: false, index: i })
+        }
+    }
+    for i in 0..state.highlights.len() {
+        let m = state.highlights[i]
+        if matches_mark(q, m.start, m.quote, m.note, m.end) {
+            entries.push(MarkRef { page: location_page(m.start), highlight: true, index: i })
+        }
+    }
+    entries.sort_by({ a, b =>
+        if a.page != b.page {
+            if a.page == 0 || (b.page != 0 && a.page > b.page) { return .Greater }
+            return .Less
+        }
+        if a.highlight != b.highlight { return if a.highlight { .Greater } else { .Less } }
+        if a.highlight { return std.text.cmp(state.highlights[a.index].record, state.highlights[b.index].record) }
+        std.text.cmp(state.bookmarks[a.index].record, state.bookmarks[b.index].record)
+    })
+    let out = std.text.Builder.from_str("# Annotations — ")
+    markdown_text(mut out, title, " ")
+    if entries.is_empty() { out.push_str(if q.text.is_empty() { "\n\nNo annotations." } else { "\n\nNo matching annotations." }) }
+    for entry in entries {
+        if entry.highlight {
+            let m = state.highlights[entry.index]
+            mark_heading(mut out, m.start, m.end)
+            out.push_str(" · Highlight\n\n> ")
+            markdown_text(mut out, m.quote, "\n> ")
+            if !m.note.is_empty() {
+                out.push_str("\n\n**Note:** ")
+                markdown_text(mut out, m.note, "  \n")
+            }
+        } else {
+            let m = state.bookmarks[entry.index]
+            mark_heading(mut out, m.location)
+            out.push_str(" · Bookmark\n\n")
+            markdown_text(mut out, m.label, "  \n")
+        }
+    }
+    out.finish()
+}
+
+// Never replace an earlier export or follow an existing symlink.
+priv fn save_markdown(source: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stem = if std.text.eq_ignore_ascii_case(std.path.extension(source) ?? "", "pdf") {
+        source[..source.len() - 4].clone()
+    } else { source.clone() }
+    let number = 1u64
+    loop {
+        let target = if number == 1 { "$stem (marks).md" } else { "$stem (marks $number).md" }
+        let fd = std.sys.Fs.open(target, .CreateNew) catch {
+            std.sys.IoError { kind: .Exists, .. } => { number += 1; continue },
+            error => fail error,
+        }
+        errdefer { let _ = std.sys.Fs.remove(target) ?? () }
+        std.sys.Fs.write_all(fd, text) catch { error => { std.sys.Fs.close_quiet(move fd); fail error } }
+        std.sys.Fs.close(move fd)?
+        return move target
+    }
+}

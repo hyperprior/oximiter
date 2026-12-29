@@ -1,0 +1,105 @@
+namespace oximiter
+
+priv const INK_RED: ui.Color = ui.Color.srgb(255, 0, 0, 1.0)
+
+priv fn ink_rect(mut v: ui.View<Action>, size: ui.Size, x: f32, y: f32, w: f32, h: f32, color: ui.Color) {
+    let left = x.max(0.0)
+    let top = y.max(0.0)
+    let right = (x + w).min(size.w)
+    let bottom = (y + h).min(size.h)
+    if right > left && bottom > top {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left, top, right - left, bottom - top), fill: color })
+    }
+}
+
+priv fn draw_stroke(mut v: ui.View<Action>, sheet: Sheet, tool: InkTool, points: Vec<Point>) {
+    if points.len() < 2 || points[0].page != sheet.tile.page { return }
+    let size = sheet.tile.size
+    let width = (sheet.full.w * 0.004).max(1.0)
+    let radius = width * 0.5
+    let x = points[0].x * sheet.full.w - sheet.x
+    let y = points[0].y * sheet.full.h - sheet.y
+    for i in 1..points.len() {
+        let u = points[i].x * sheet.full.w - sheet.x
+        let t = points[i].y * sheet.full.h - sheet.y
+        let left = x.min(u)
+        let top = y.min(t)
+        let w = (x - u).abs()
+        let h = (y - t).abs()
+        if tool == .Redact {
+            ink_rect(mut v, size, left, top, w, h, ui.Color.srgb(0, 0, 0, 1.0))
+        } else if tool == .Box {
+            for edge in [top, top + h] { ink_rect(mut v, size, left - radius, edge - radius, w + width, width, INK_RED) }
+            for edge in [left, left + w] { ink_rect(mut v, size, edge - radius, top, width, h, INK_RED) }
+        } else if left <= size.w + radius && top <= size.h + radius && x.max(u) >= -radius && y.max(t) >= -radius {
+            // The desktop compositor exposes rounded rectangles, not paths.
+            let steps = (w.max(h) / radius).ceil().max(1.0).to_u64()
+            for j in 0..=steps {
+                let fraction = j.to_f32() / steps.to_f32()
+                let a = x + (u - x) * fraction - radius
+                let b = y + (t - y) * fraction - radius
+                if a >= 0.0 && b >= 0.0 && a + width <= size.w && b + width <= size.h {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(a, b, width, width), fill: INK_RED, radius })
+                } else { ink_rect(mut v, size, a, b, width, width, INK_RED) }
+            }
+        }
+        x = u
+        y = t
+    }
+}
+
+priv fn draw_markup(mut v: ui.View<Action>, sheet: Sheet, m: Markup) {
+    // The writer burns masks last, even if ink was drawn over an earlier mask.
+    for masks in [false, true] {
+        for stroke in m.strokes {
+            if (stroke.tool == .Redact) == masks { draw_stroke(mut v, sheet, stroke.tool, stroke.points) }
+        }
+        if (m.tool == .Redact) == masks { draw_stroke(mut v, sheet, m.tool, m.draft) }
+    }
+}
+
+priv fn markup_bar(mut v: ui.View<Action>, m: Markup, action: ui.StyleId, primary: ui.StyleId, accent: ui.StyleId) {
+    if m.saving {
+        v.label_styled(match m.text_layer {
+            .OCR => "Recognizing visible text…", .Original => "Preserving PDF text…", .ImageOnly => "Creating image-only PDF…",
+        }, accent)
+        return
+    }
+    if !m.error.is_empty() {
+        v.label_styled(m.error, accent)
+        v.space()
+        v.button_styled("back", "Back", action, .Escape)
+    } else if m.discard {
+        v.label("Discard these unsaved edits?")
+        v.space()
+        v.button_styled("back", "Keep editing", action, .Escape)
+        v.button_styled("discard", "Discard", primary, .DiscardInk)
+    } else if m.review {
+        v.col("warning", ui.Box { gap: 2.0 }) { mut v =>
+            if m.text_layer == .Original {
+                v.label_styled("Trusted PDFs only", accent)
+                v.label("Hidden text may survive")
+            } else {
+                v.label_styled("New copy · Original kept", accent)
+                v.label(if m.text_layer == .OCR { "OCR may misread visible text" } else { "No selectable text" })
+            }
+        }
+        v.button_styled("text-layer", match m.text_layer {
+            .OCR => "Text: OCR", .Original => "Original text", .ImageOnly => "Image only",
+        }, action, .CycleTextLayer)
+        v.button_styled("back", "Back", action, .Escape)
+        v.button_styled("save", "Save copy", primary, .ApplyInk)
+    } else {
+        for tool in [InkTool.Redact, InkTool.Pen, InkTool.Line, InkTool.Box] {
+            let name = match tool { .Redact => "Redact", .Pen => "Pen", .Line => "Line", .Box => "Box" }
+            v.button_styled(name, name, if tool == m.tool { primary } else { action }, .Tool(tool))
+        }
+        if !m.strokes.is_empty() { v.button_styled("undo", "Undo", action, .UndoInk) }
+        v.space()
+        if v.width() > 800.0 {
+            v.label_styled(if m.strokes.is_empty() { "Drag on the page" } else { "${m.strokes.len()} edits · Preview" }, accent)
+        }
+        v.button_styled("cancel", "Cancel", action, .Escape)
+        if !m.strokes.is_empty() { v.button_styled("review", "Review", primary, .ReviewInk) }
+    }
+}

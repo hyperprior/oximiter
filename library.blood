@@ -6,10 +6,13 @@ priv enum ShelfFilter { Reading, All, Done }
 priv enum LibraryAction {
     Browse, Back, Resume(u64), Edit(str), Submit, Up, Folder, Choose(u64), Refresh, Quit,
     Filter(ShelfFilter), Completion(u64), Stats,
+    Search, Query(str), Result(u64),
 }
 
 priv struct Library {
     items: Vec<ShelfItem>,
+    find: LibrarySearch = LibrarySearch {},
+    result: Option<LibraryHit> = .None,
     filter: ShelfFilter = .Reading,
     visible: Vec<u64> = [],
     changing: Option<u64> = .None,
@@ -41,7 +44,28 @@ priv fn library_input(mut s: Library, move action: LibraryAction, move cmds: ui.
     match move action {
         .Quit => cmds.quit(),
         .Refresh => s.refresh = true,
-        .Back => { s.browsing = false; s.stats_open = false; s.report = .None; s.error = "" },
+        .Back => {
+            s.browsing = false
+            s.stats_open = false
+            s.report = .None
+            s.error = ""
+            if s.find.open { s.find = LibrarySearch {}; cmds.focus(ui.Id.none()) }
+        },
+        .Search => {
+            s.find.open = true
+            s.error = ""
+            cmds.focus(ui.key("library").child("body").child("search").child("query"))
+        },
+        .Query(text) => {
+            s.error = ""
+            s.find = LibrarySearch { open: true, input: move text, restart: true }
+        },
+        .Result(i) => {
+            if i < s.find.hits.len() {
+                s.pending = .Some(s.find.hits[i].path.clone())
+                s.result = s.find.hits.get_cloned(i)
+            }
+        },
         .Stats => { s.stats_open = true; s.refresh = true },
         .Filter(filter) => {
             s.stats_open = false
@@ -103,8 +127,8 @@ priv fn visit_path(mut s: Library, home: str, input: str) -> Option<str> needs {
 }
 
 priv fn library(root: str, local: LocalFiles, home: str, mut window: ui.Window, mut viewport: ui.Size,
-    mut filter: ShelfFilter, move error: str) -> Option<str>
-    needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, MacRaster } {
+    mut filter: ShelfFilter, mut query: str, mut result: Option<LibraryHit>, move error: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, ui.WindowHost, MacRaster, Pdf } {
     let _ = window.set_title("Oximiter")
     let items = shelf(root, local.history, local.shared) catch {
         Problem { message } => { error = move message; [] },
@@ -112,6 +136,9 @@ priv fn library(root: str, local: LocalFiles, home: str, mut window: ui.Window, 
     }
     let stats: Option<ReadingStats> = try reading_stats(root)
     let s = Library { items, error, stats }
+    let scan = BookScan {}
+    defer release_scan(mut scan)
+    if !query.is_empty() { s.find = LibrarySearch { open: true, input: query.clone(), restart: true } }
     filter_books(mut s, filter)
     defer { filter = s.filter }
     let scene = ui.Scene.new<LibraryAction>(viewport.w, viewport.h)
@@ -127,9 +154,18 @@ priv fn library(root: str, local: LocalFiles, home: str, mut window: ui.Window, 
                 return .Some(std.text.from_utf8(path) ?? "")
             }
         }
+        if !s.find.open { release_scan(mut scan) }
+        else if library_busy(s.find) {
+            let changed = scan_library(mut s.find, mut scan, root, local, true) catch {
+                Problem { message } => { s.error = move message; true },
+                std.sys.IoError { kind, .. } => { s.error = kind.message(); true },
+            }
+            if changed { scene.invalidate() }
+        }
         let frame = scene.step_host_with(s, mut window, draw_library)
         present(mut window, mut scene, frame)
-        if !window.poll_inputs_with(100, mut events.slice_mut(0, 128), mut scene, mut s, ui.OutlineText {}, draw_library, library_input) {
+        let wait: u64 = if library_busy(s.find) { 4 } else { 100 }
+        if !window.poll_inputs_with(wait, mut events.slice_mut(0, 128), mut scene, mut s, ui.OutlineText {}, draw_library, library_input) {
             return .None
         }
         if s.changing is .Some(i) {
@@ -168,6 +204,12 @@ priv fn library(root: str, local: LocalFiles, home: str, mut window: ui.Window, 
             s.pending = .Some(if s.folder.is_empty() { "." } else { s.folder.clone() })
         }
         let .Some(path) = move std.mem.replace(mut s.pending, .None) else { continue }
+        if s.result.is_some() {
+            query = s.find.input.clone()
+            result = move s.result
+            return .Some(move path)
+        }
+        query = ""
         let choice = visit_path(mut s, home, path) catch {
             std.sys.IoError { kind, .. } => { s.error = "${kind.message()}: $path"; .None },
         }

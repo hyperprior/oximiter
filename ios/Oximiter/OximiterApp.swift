@@ -2,10 +2,19 @@ import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+extension Color {
+    static let scarlet = Color(red: 1, green: 84 / 255, blue: 97 / 255)
+    static let crimson = Color(red: 197 / 255, green: 16 / 255, blue: 42 / 255)
+}
+
 @main
 struct OximiterApp: App {
     var body: some Scene {
-        WindowGroup { LibraryView() }
+        WindowGroup {
+            LibraryView()
+                .preferredColorScheme(.dark)
+                .tint(.scarlet)
+        }
     }
 }
 
@@ -18,6 +27,8 @@ private struct LibraryView: View {
 
     @Environment(\.scenePhase) private var phase
     @State private var recent: [Recent] = []
+    @State private var query = ""
+    @State private var result: LibraryMatch?
     @State private var stats: ReadingStats?
     @State private var filter = ShelfFilter.reading
     @State private var changing = Set<String>()
@@ -35,9 +46,11 @@ private struct LibraryView: View {
     var body: some View {
         NavigationStack {
             if let book {
-                ReaderView(book: book, covered: opening || problem != nil, saveCopy: saveCopy) {
+                ReaderView(book: book, covered: opening || problem != nil, saveCopy: saveCopy,
+                           openCopy: open, initialFind: result?.pdfTerm ?? "") {
                     book.flush()
                     self.book = nil
+                    result = nil
                     refresh()
                 }
                 .id(ObjectIdentifier(book))
@@ -84,52 +97,18 @@ private struct LibraryView: View {
     }
 
     private var library: some View {
-        let next = filter == .done ? nil : recent.first { !$0.done }?.id
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                if let stats {
-                    HStack {
-                        pageCount("Today", stats.today)
-                        Divider()
-                        pageCount("This week", stats.week)
+                if !term.isEmpty && !folderUnavailable {
+                    LibraryResults(folder: folder, term: term) { hit in
+                        do {
+                            let url = try FileAccess.resolve(hit.book, folder: folder)
+                            openBook(url, hit: hit)
+                        } catch { problem = "Use Open PDF to locate this book again." }
                     }
-                    .padding(16)
-                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 12))
-                }
-                Text("Recent books").font(.title2.bold())
-                Picker("Show books", selection: $filter) {
-                    ForEach(ShelfFilter.allCases, id: \.self) { Text($0.rawValue) }
-                }
-                .pickerStyle(.segmented)
-                if folderUnavailable {
-                    ContentUnavailableView("Storage unavailable", systemImage: "folder.badge.questionmark",
-                                           description: Text("Choose storage below to load your books."))
-                } else if filter == .done && !recent.contains(where: \.done) {
-                    ContentUnavailableView("No books marked done", systemImage: "checkmark.circle",
-                                           description: Text("Use Mark Done next to a book in Reading to see it here."))
-                } else if recent.isEmpty {
-                    ContentUnavailableView {
-                        Label("Open a PDF to start reading", systemImage: "book.pages")
-                    } description: {
-                        Text("Your books and last-read pages will appear here.")
-                    } actions: {
-                        Button("Browse PDFs") { pick(.pdf) }.buttonStyle(.borderedProminent)
-                    }
-                } else if filter == .reading && next == nil {
-                    ContentUnavailableView {
-                        Label("All caught up", systemImage: "checkmark.circle")
-                    } description: {
-                        Text("All your recent books are marked done.")
-                    } actions: {
-                        Button("View finished books") { filter = .done }
-                    }
-                } else {
-                    ForEach(recent) { item in
-                        if filter == .all || item.done == (filter == .done) {
-                            bookRow(item, resume: item.id == next)
-                        }
-                    }
-                }
+                    .id(folder.map(ObjectIdentifier.init))
+                } else { recentBooks }
             }
             .disabled(folderUnavailable)
             .frame(maxWidth: 720, alignment: .leading).padding()
@@ -140,6 +119,8 @@ private struct LibraryView: View {
                 refresh { continuation.resume() }
             }
         }
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "All books, marks and PDF text")
+        .autocorrectionDisabled()
         .navigationTitle("Oximiter")
         .navigationBarTitleDisplayMode(.inline)
         .navigationDestination(isPresented: $showingStats) {
@@ -160,7 +141,7 @@ private struct LibraryView: View {
         .safeAreaInset(edge: .bottom) {
             VStack(spacing: 8) {
                 if folder?.shared != true {
-                    Button("Connect Books Folder…") { pick(.folder, books: true) }.buttonStyle(.borderedProminent)
+                    Button("Connect Books Folder…") { pick(.folder, books: true) }.buttonStyle(.borderedProminent).tint(.crimson)
                     Text("Choose the folder containing your PDFs. Oximiter merges local reading data into its Oximiter subfolder.")
                         .font(.caption).multilineTextAlignment(.center).foregroundStyle(.secondary)
                 }
@@ -181,11 +162,58 @@ private struct LibraryView: View {
         }
     }
 
+    @ViewBuilder private var recentBooks: some View {
+        let next = filter == .done ? nil : recent.first { !$0.done }?.id
+        if let stats {
+            HStack {
+                pageCount("Today", stats.today)
+                Divider()
+                pageCount("This week", stats.week)
+            }
+            .padding(16)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 12))
+        }
+        Text("Recent books").font(.title2.bold())
+        Picker("Show books", selection: $filter) {
+            ForEach(ShelfFilter.allCases, id: \.self) { Text($0.rawValue) }
+        }
+        .pickerStyle(.segmented)
+        if folderUnavailable {
+            ContentUnavailableView("Storage unavailable", systemImage: "folder.badge.questionmark",
+                                   description: Text("Choose storage below to load your books."))
+        } else if filter == .done && !recent.contains(where: \.done) {
+            ContentUnavailableView("No books marked done", systemImage: "checkmark.circle",
+                                   description: Text("Use Mark Done next to a book in Reading to see it here."))
+        } else if recent.isEmpty {
+            ContentUnavailableView {
+                Label("Open a PDF to start reading", systemImage: "book.pages")
+            } description: {
+                Text("Your books and last-read pages will appear here.")
+            } actions: {
+                Button("Browse PDFs") { pick(.pdf) }.buttonStyle(.borderedProminent).tint(.crimson)
+            }
+        } else if filter == .reading && next == nil {
+            ContentUnavailableView {
+                Label("All caught up", systemImage: "checkmark.circle")
+            } description: {
+                Text("All your recent books are marked done.")
+            } actions: {
+                Button("View finished books") { filter = .done }
+            }
+        } else {
+            ForEach(recent) { item in
+                if filter == .all || item.done == (filter == .done) {
+                    bookRow(item, resume: item.id == next)
+                }
+            }
+        }
+    }
+
     private func bookRow(_ item: Recent, resume: Bool) -> some View {
         let url = item.url
         return HStack(spacing: 12) {
             Button {
-                do { open(try FileAccess.resolve(item, folder: folder)) }
+                do { open(try FileAccess.resolve(item.book, folder: folder)) }
                 catch { problem = "Use Open PDF to locate this book again." }
             } label: {
                 VStack(alignment: .leading, spacing: 6) {
@@ -193,9 +221,9 @@ private struct LibraryView: View {
                     Text(url.deletingLastPathComponent().lastPathComponent)
                         .foregroundStyle(.secondary).lineLimit(1)
                     Text(item.page > 0 ? "Page \(item.page) / \(item.book.pages)" : "Page unavailable")
-                        .monospacedDigit().foregroundStyle(.orange)
+                        .monospacedDigit().foregroundStyle(Color.scarlet)
                     if resume {
-                        Label("Continue", systemImage: "arrow.right").bold().foregroundStyle(.orange)
+                        Label("Continue", systemImage: "arrow.right").bold().foregroundStyle(Color.scarlet)
                     }
                 }
                 .font(.subheadline)
@@ -283,6 +311,7 @@ private struct LibraryView: View {
             folder = access
             folderUnavailable = false
             recent = []
+            query = ""
             stats = nil
             changing.removeAll()
             filter = .reading
@@ -290,8 +319,11 @@ private struct LibraryView: View {
         } catch { problem = error.localizedDescription }
     }
 
-    private func open(_ url: URL) {
+    private func open(_ url: URL) { openBook(url, hit: nil) }
+
+    private func openBook(_ url: URL, hit: LibraryMatch?) {
         guard !opening, !folderUnavailable else { return }
+        result = hit
         connecting = false
         opening = true
         book?.flush()
@@ -302,6 +334,7 @@ private struct LibraryView: View {
         guard !opening, let book else { return }
         opening = true
         savingCopy = true
+        result = nil
         book.saveCopy(deleting: pages, completion: finishOpening)
     }
 
@@ -312,7 +345,10 @@ private struct LibraryView: View {
         do {
             let (store, state) = try result.get()
             if savingCopy { notice = store.savedCopyMessage }
-            let reader = try Book(store: store, state: state) { [error = $problem] in
+            if let hit = self.result, hit.book.id != store.id {
+                throw ReadingError("PDF changed. Reopen it with Open PDF to update the library.")
+            }
+            let reader = try Book(store: store, state: state, destination: self.result?.page) { [error = $problem] in
                 error.wrappedValue = $0.localizedDescription
             }
             showingStats = false
@@ -387,7 +423,7 @@ private struct StatsView: View {
             ForEach(daily, id: \.date) { day in
                 HStack {
                     Text(day.date)
-                    ProgressView(value: Double(day.pages), total: Double(peak)).tint(.orange)
+                    ProgressView(value: Double(day.pages), total: Double(peak)).tint(.scarlet)
                     Text(day.pages, format: .number)
                 }
                 .font(.subheadline.monospacedDigit())
@@ -412,7 +448,11 @@ private struct ReaderView: View {
     let book: Book
     let covered: Bool
     let saveCopy: (ClosedRange<Int>) -> Void
+    let openCopy: (URL) -> Void
+    @State var initialFind: String
     let close: () -> Void
+    @State private var markup = false
+    @State private var savedMarkup: URL?
     @Environment(\.scenePhase) private var scenePhase
     @State private var hasSelection = false
     @State private var showingNotes = false
@@ -429,13 +469,22 @@ private struct ReaderView: View {
 
     var body: some View {
         let visible = scenePhase == .active && !covered && !book.saving && !showingNotes && !searching
-            && tappedHighlight == nil && !addingBookmark && !jumping && !deleting && confirmedPages == nil
+            && tappedHighlight == nil && !addingBookmark && !jumping && !deleting && !markup && confirmedPages == nil
         let readingPage = visible ? book.page : nil
         VStack(spacing: 0) {
-            if searching { FindInPDF(book: book) { searching = false } }
+            if searching { FindInPDF(book: book, close: { searching = false; initialFind = "" }, query: initialFind) }
             DocumentView(canvas: book.canvas)
                 .ignoresSafeArea(.container, edges: !searching && UIDevice.current.userInterfaceIdiom == .phone ? .vertical : [])
         }
+            .onAppear { if !initialFind.isEmpty { searching = true } }
+            .fullScreenCover(isPresented: $markup, onDismiss: {
+                if let url = savedMarkup { savedMarkup = nil; openCopy(url) }
+            }) {
+                MarkupEditor(book: book) { url in
+                    savedMarkup = url
+                    markup = false
+                }
+            }
             .statusBarHidden(!controlsVisible)
             .toolbar(controlsVisible && !searching ? .visible : .hidden, for: .navigationBar, .bottomBar)
             .onReceive(book.canvas.pageTap) { mark in
@@ -460,6 +509,8 @@ private struct ReaderView: View {
                     if book.saving { ProgressView() }
                     else { Button("Bookmarks and Highlights", systemImage: "list.bullet") { showingNotes = true } }
                     Menu("PDF Actions", systemImage: "ellipsis.circle") {
+                        Button("Draw & Redact…", systemImage: "pencil.and.outline") { markup = true }
+                            .disabled(book.saving)
                         Button("Delete Pages…", systemImage: "trash") { deleting = true }
                             .disabled(book.saving)
                     }
@@ -481,7 +532,7 @@ private struct ReaderView: View {
                         .disabled(book.page == book.document.pageCount)
                     Spacer()
                     Button("Highlight Selection", systemImage: "highlighter", action: book.highlight)
-                        .disabled(!hasSelection || book.saving).tint(.orange)
+                        .disabled(!hasSelection || book.saving).tint(.scarlet)
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .PDFViewPageChanged, object: book.canvas)) { _ in
@@ -577,25 +628,52 @@ private struct DeletePagesView: View {
     }
 }
 
+private struct MarkdownDocument: FileDocument {
+    static let type = UTType(filenameExtension: "md") ?? .plainText
+    static var readableContentTypes: [UTType] { [type] }
+    let data: Data
+
+    init(data: Data) { self.data = data }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let bytes = configuration.file.regularFileContents else { throw CocoaError(.fileReadCorruptFile) }
+        data = bytes
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
+    }
+}
+
 private struct NotesView: View {
     let book: Book
     @Environment(\.dismiss) private var dismiss
     @State private var pendingRemoval: String?
     @State private var editing: Highlight?
+    @State private var query = ""
+    @State private var preparing = false
+    @State private var export: MarkdownDocument?
+    @State private var exporting = false
+    @State private var exportError: String?
 
     var body: some View {
+        let marks = book.state.matching(query)
+        let empty = marks.bookmarks.isEmpty && marks.highlights.isEmpty
+        let filtered = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         NavigationStack {
             List {
-                Section("Bookmarks") {
-                    if book.state.bookmarks.isEmpty { Text("Tap the bookmark button to save a page.").foregroundStyle(.secondary) }
-                    ForEach(book.state.bookmarks.indices, id: \.self) { index in
-                        let item = book.state.bookmarks[index]
+                if empty && filtered { ContentUnavailableView.search(text: query) }
+                Section {
+                    if !filtered && marks.bookmarks.isEmpty { Text("Tap the bookmark button to save a page.").foregroundStyle(.secondary) }
+                    ForEach(marks.bookmarks, id: \.record) { item in
                         row(item.label, location: item.location, record: item.record)
                     }
+                } header: {
+                    if !filtered || !marks.bookmarks.isEmpty { Text("Bookmarks") }
                 }
-                Section("Highlights") {
-                    if book.state.highlights.isEmpty { Text("Select text, then tap the highlighter.").foregroundStyle(.secondary) }
-                    ForEach(book.state.highlights) { item in
+                Section {
+                    if !filtered && marks.highlights.isEmpty { Text("Select text, then tap the highlighter.").foregroundStyle(.secondary) }
+                    ForEach(marks.highlights) { item in
                         VStack(alignment: .leading, spacing: 10) {
                             row(item.quote, location: item.start, record: item.record,
                                 line: item.rects?.first, note: item.note)
@@ -607,11 +685,41 @@ private struct NotesView: View {
                             .disabled(book.saving)
                         }
                     }
+                } header: {
+                    if !filtered || !marks.highlights.isEmpty { Text("Highlights") }
                 }
             }
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Text or page:12")
             .navigationTitle("Bookmarks & Highlights")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("Done") { dismiss() } }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(filtered ? "Export Matches as Markdown" : "Export Markdown", systemImage: "square.and.arrow.up") {
+                        preparing = true
+                        book.store.markdown(marks) { result in
+                            preparing = false
+                            switch result {
+                            case .success(let data):
+                                export = MarkdownDocument(data: data)
+                                exporting = true
+                            case .failure(let error): exportError = error.localizedDescription
+                            }
+                        }
+                    }
+                    .labelStyle(.iconOnly)
+                    .disabled(empty || preparing || book.saving)
+                }
+                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+            }
+            .fileExporter(isPresented: $exporting, document: export, contentType: MarkdownDocument.type,
+                          defaultFilename: book.store.file.url.deletingPathExtension().lastPathComponent + " (marks).md") { result in
+                export = nil
+                if case .failure(let error) = result { exportError = error.localizedDescription }
+            }
+            .alert("Export failed", isPresented: Binding(
+                get: { exportError != nil },
+                set: { if !$0 { exportError = nil } }
+            )) { Button("OK", role: .cancel) {} } message: { Text(exportError ?? "") }
             .refreshable { book.update() }
             .sheet(item: $editing) { highlight in
                 NoteEditor(book: book, highlight: highlight, text: highlight.note ?? "")

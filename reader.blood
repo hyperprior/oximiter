@@ -19,7 +19,9 @@ priv extern service Pdf {
     fn link(doc: u64, page: u32, x: f32, y: f32, @ptr mut point: [f32], mut url: [u8]) -> i64 = "ox_pdf_link";
     fn web(url: [u8]) -> i32 = "ox_pdf_web";
     fn delete_pages(doc: u64, source: i32, output: i32, first: u32, last: u32) -> i32 = "ox_pdf_delete";
+    fn flatten(doc: u64, output: i32, segments: [f32], text_layer: i32) -> i32 = "ox_pdf_flatten";
     fn render(doc: u64, spec: RasterSpec, mut rgba: [u8]) -> i32 = "ox_pdf_render";
+    fn render_base(doc: u64, spec: RasterSpec, mut rgba: [u8]) -> i32 = "ox_pdf_render_base";
     fn index(fd: i32, length: u64, pages: u32, start: u32, path: [u8]) -> u64 = "ox_pdf_index";
     fn index_close(cache: u64) = "ox_pdf_index_close";
     fn indexed(cache: u64, doc: u64, first: u32, query: [u8], @ptr mut hits: [u64], pages: u64) -> i32 = "ox_pdf_indexed";
@@ -103,7 +105,7 @@ priv fn raster_spec(page: u64, size: ui.Size, scale: f32, x: f32, y: f32, densit
 // Render only the visible rectangle, even at maximum zoom. Reuse the pixel
 // buffer and the window's texture slots instead of allocating per page turn.
 priv fn paint(doc: u64, mut window: ui.Window, mut pixels: Vec<u8>, old: ui.ImageId,
-    page: u64, size: ui.Size, scale: f32, x: f32, y: f32, density: f32) -> Tile
+    page: u64, size: ui.Size, scale: f32, x: f32, y: f32, density: f32, base: bool = false) -> Tile
     needs { Pdf, ui.WindowHost, MacRaster } fails { Problem } {
     let spec = raster_spec(page, size, scale, x, y, density)
     if std.os.target() == .MacOs {
@@ -114,7 +116,9 @@ priv fn paint(doc: u64, mut window: ui.Window, mut pixels: Vec<u8>, old: ui.Imag
     let len = spec.width.to_u64() * spec.height.to_u64() * 4
     // Growth never needs to copy the old page or double the allocation.
     if len > pixels.len() { pixels = Vec.filled(len, 0) }
-    if Pdf.render(doc, spec, mut pixels.slice_mut(0, len)) == 0 {
+    let rendered = if base { Pdf.render_base(doc, spec, mut pixels.slice_mut(0, len)) }
+        else { Pdf.render(doc, spec, mut pixels.slice_mut(0, len)) }
+    if rendered == 0 {
         fail Problem { message: "could not render page $page" }
     }
     let image = window.replace_image(old, pixels.slice(0, len), spec.width.to_u64(), spec.height.to_u64())
@@ -166,20 +170,24 @@ priv fn update_thumbnails(doc: u64, mut window: ui.Window, mut pixels: Vec<u8>, 
         let slot = n % s.thumbs.len()
         if s.thumbs[slot].page == n { continue }
         let preview = preview_layout(page_size(doc, n)?)
-        s.thumbs[slot] = paint(doc, mut window, mut pixels, s.thumbs[slot].image, n, preview.full, preview.scale, 0.0, 0.0, density)?
+        s.thumbs[slot] = paint(doc, mut window, mut pixels, s.thumbs[slot].image, n, preview.full, preview.scale, 0.0, 0.0, density, s.markup.active)?
     }
 }
 
 // These paths stay on this computer, independent of the synced database.
 priv struct LocalFiles { history: str, cache: str, shared: bool }
 
-priv fn desktop(root: str, home: str, initial: Option<str>, shared: bool)
-    needs { std.sys.Fs, std.sys.Clock, Pdf, ui.WindowHost, MacRaster } fails { std.sys.IoError, Problem } {
-    let local = LocalFiles {
+priv fn local_files(home: str, shared: bool) -> LocalFiles {
+    LocalFiles {
         shared,
         history: std.path.join(home, ".config/oximiter/recent.json"),
         cache: if std.os.target() == .MacOs { "$home/Library/Caches/oximiter" } else { "$home/.cache/oximiter" },
     }
+}
+
+priv fn desktop(root: str, home: str, initial: Option<str>, shared: bool)
+    needs { std.sys.Fs, std.sys.Clock, Pdf, ui.WindowHost, MacRaster } fails { std.sys.IoError, Problem } {
+    let local = local_files(home, shared)
     // A new scene won't receive a resize until the user resizes again.
     let viewport = ui.Size { w: 1080.0, h: 800.0 }
     let window = ui.Window.open(viewport.w, viewport.h, "Oximiter", .Dark, .Standard { min_w_pt: 560.0, min_h_pt: 360.0 })
@@ -190,14 +198,16 @@ priv fn desktop(root: str, home: str, initial: Option<str>, shared: bool)
     let startup = initial.is_some()
     let error = ""
     let filter = ShelfFilter.Reading
+    let query = ""
     loop {
+        let result: Option<LibraryHit> = .None
         let requested = std.mem.replace(mut pending, .None)
         let choice = if requested.is_some() { move requested } else {
-            library(root, local, home, mut window, mut viewport, mut filter, move error)
+            library(root, local, home, mut window, mut viewport, mut filter, mut query, mut result, move error)
         }
         let .Some(path) = move choice else { return }
         error = ""
-        let exit = open_reader(root, local, path, mut window, mut viewport) catch {
+        let exit = open_reader(root, local, path, mut window, mut viewport, result, query) catch {
             std.sys.IoError { kind, .. } => {
                 if startup { fail std.sys.IoError { kind, path: path.clone() } }
                 error = "${kind.message()}: $path"; continue
@@ -227,7 +237,8 @@ priv fn release_images(s: Reader, mut window: ui.Window) needs { ui.WindowHost, 
 
 priv enum ReaderExit { Quit, Library, Edited(str) }
 
-priv fn open_reader(root: str, local: LocalFiles, path: str, mut window: ui.Window, mut viewport: ui.Size) -> ReaderExit
+priv fn open_reader(root: str, local: LocalFiles, path: str, mut window: ui.Window, mut viewport: ui.Size,
+    result: Option<LibraryHit>, query: str) -> ReaderExit
     needs { std.sys.Fs, std.sys.Clock, Pdf, ui.WindowHost, MacRaster } fails { std.sys.IoError, Problem } {
     let file = std.sys.Fs.open(path, .ReadNonBlock)?
     defer std.sys.Fs.close_quiet(move file)
@@ -243,6 +254,12 @@ priv fn open_reader(root: str, local: LocalFiles, path: str, mut window: ui.Wind
     let state = load_state(dir)?
     let initial = std.num.clamp(location_page(state.position ?? ""), 1, pages)
     let s = Reader { page: initial, pages, state }
+    if result is .Some(hit) {
+        if hit.id != id { fail Problem { message: "PDF changed. Reopen the file to update your library." } }
+        if hit.page > 0 { go(mut s, hit.page) }
+        if hit.source == "PDF" { edit_query(mut s, query.clone()) }
+        else if hit.source != "Title" { s.marks = true; s.filtering_marks = true; s.mark_input = query.clone() }
+    }
     let indexing = false
     defer Pdf.index_close(s.cache)
     let title = std.path.file_name(path) ?? "Document"
@@ -274,7 +291,7 @@ priv fn open_reader(root: str, local: LocalFiles, path: str, mut window: ui.Wind
         }
         if s.search.open && update_search(mut s, doc) { scene.invalidate() }
         if !s.jobs.is_empty() {
-            process_jobs(mut s, doc, dir, window)
+            process_jobs(mut s, doc, dir, path, window)
             scene.invalidate()
         }
         let previous = s.rendered
@@ -284,7 +301,7 @@ priv fn open_reader(root: str, local: LocalFiles, path: str, mut window: ui.Wind
             activity.preview_at = 0
             dismiss_preview(mut s, mut window, mut scene)
             let outgoing: Option<Sheet> = if std.os.target() == .MacOs && turning && previous != s.page &&
-                !resized && !s.search.open && !s.help && s.sheets.len() == 1 { .Some(s.sheets[0]) } else { .None }
+                !resized && !s.search.open && !s.markup.active && !s.help && s.sheets.len() == 1 { .Some(s.sheets[0]) } else { .None }
             let area = s.area
             update_images(doc, mut window, mut pixels, mut s, scene.vp())?
             if outgoing is .Some(old) {
@@ -309,6 +326,15 @@ priv fn open_reader(root: str, local: LocalFiles, path: str, mut window: ui.Wind
         }
         let frame = scene.step_host_with(s, mut window, draw)
         present(mut window, mut scene, frame)
+        if s.markup.saving {
+            s.markup.saving = false
+            s.markup.review = false
+            let copy = save_markup(path, id, doc, s.markup.strokes, s.markup.text_layer) catch {
+                std.sys.IoError { kind, .. } => { s.markup.error = "Save failed: ${kind.message()}"; scene.invalidate(); continue },
+                Problem { message } => { s.markup.error = move message; scene.invalidate(); continue },
+            }
+            return .Edited(move copy)
+        }
         if s.exporting && s.cut is .Some(cut) {
             s.exporting = false
             s.cut = .None
@@ -343,7 +369,7 @@ priv fn open_reader(root: str, local: LocalFiles, path: str, mut window: ui.Wind
         // Sync providers deliver immutable records via directory changes. Do
         // not move the viewport while the reader has unsaved input or edits.
         if saved == s.page && s.page == s.rendered && s.jobs.is_empty() && !s.dirty &&
-            !s.search.open && !s.naming && !s.deleting && s.web.is_empty() && s.drag.is_none() && std.sys.Clock.now() - last_check >= 1000000000 {
+            !s.search.open && !s.naming && !s.deleting && !s.markup.active && s.web.is_empty() && s.drag.is_none() && std.sys.Clock.now() - last_check >= 1000000000 {
             last_check = std.sys.Clock.now()
             let meta: Option<std.sys.Stat> = try std.sys.Fs.stat(dir)
             if meta is .Some(info) && info.modified.ns != stamp {
@@ -377,7 +403,7 @@ priv fn open_reader(root: str, local: LocalFiles, path: str, mut window: ui.Wind
         }
         if s.library { break }
     }
-    if !s.jobs.is_empty() { process_jobs(mut s, doc, dir, window) }
+    if !s.jobs.is_empty() { process_jobs(mut s, doc, dir, path, window) }
     if saved != s.rendered { save_position(dir, "page:${s.rendered}")? }
     if s.library { .Library } else { .Quit }
 }

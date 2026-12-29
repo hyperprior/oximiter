@@ -1,5 +1,17 @@
 namespace oximiter
 
+// Shared desktop palette. Keep the brighter red for text on dark surfaces.
+priv const CANVAS: ui.Color = ui.Color.srgb(6, 6, 7, 1.0)
+priv const PANEL: ui.Color = ui.Color.srgb(17, 16, 18, 1.0)
+priv const CARD: ui.Color = ui.Color.srgb(25, 23, 26, 1.0)
+priv const CONTROL: ui.Color = ui.Color.srgb(38, 35, 38, 1.0)
+priv const HOVER: ui.Color = ui.Color.srgb(48, 38, 42, 1.0)
+priv const PAPER: ui.Color = ui.Color.srgb(255, 249, 247, 1.0)
+priv const MUTED: ui.Color = ui.Color.srgb(181, 172, 174, 1.0)
+priv const CRIMSON: ui.Color = ui.Color.srgb(197, 16, 42, 1.0)
+priv const SCARLET: ui.Color = ui.Color.srgb(255, 84, 97, 1.0)
+priv const WINE: ui.Color = ui.Color.srgb(62, 13, 22, 1.0)
+
 priv fn shortcuts(mut v: ui.View<Action>) {
     let plain = ui.Mods {}
     let shift = ui.Mods { shift: true }
@@ -17,6 +29,7 @@ priv fn shortcuts(mut v: ui.View<Action>) {
     v.key(.Backspace, plain, .DeleteDigit)
     v.key(.Char { ch: '[' }, ui.Mods { cmd: true }, .Back)
     v.key(.Char { ch: 'd' }, plain, .DeletePages)
+    v.key(.Char { ch: 'a' }, plain, .Markup)
     v.key(.Escape, plain, .Escape)
     v.key(.Char { ch: 'g' }, plain, .Jump)
     v.key(.Char { ch: 'G' }, shift, .End)
@@ -36,6 +49,7 @@ priv fn shortcuts(mut v: ui.View<Action>) {
     v.key(.Char { ch: 'o' }, plain, .Library)
     v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .Library)
     v.key(.Char { ch: 'm' }, plain, .Marks)
+    v.key(.Char { ch: '/' }, plain, .SearchMarks)
     v.key(.Char { ch: 'H' }, shift, .HighlightText)
     v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .CopyText)
     v.key(.Char { ch: '?' }, shift, .Help)
@@ -46,14 +60,12 @@ priv fn shortcuts(mut v: ui.View<Action>) {
 priv fn toolbar(s: Reader, mut v: ui.View<Action>, panel: ui.StyleId) {
     let button = ui.Style {
         pad: ui.Insets.xy(9.0, 6.0), radius: 6.0,
-        bg: .Some(ui.Color.srgb(44, 47, 51, 1.0)),
-        font: ui.Font { tabular_digits: true },
-        color: .Some(ui.Color.srgb(232, 234, 235, 1.0)),
-        hover_bg: .Some(ui.Color.srgb(63, 67, 71, 1.0)),
-        pressed_bg: .Some(ui.Color.srgb(87, 88, 89, 1.0)),
+        bg: .Some(CONTROL), font: ui.Font { tabular_digits: true },
+        color: .Some(PAPER), hover_bg: .Some(HOVER), pressed_bg: .Some(WINE),
     }
     let normal = v.style(button)
-    let active = v.style(ui.Style { bg: .Some(ui.Color.srgb(65, 54, 41, 1.0)), color: .Some(ui.Color.srgb(249, 198, 125, 1.0)), ..button })
+    let active = v.style(ui.Style { bg: .Some(CRIMSON), hover_bg: .Some(WINE), ..button })
+    let counter = v.style(ui.Style { color: .Some(SCARLET), bg: .Some(PANEL), ..button })
     // Blood extends the content under the macOS window controls.
     let pad = ui.Insets { left: if std.os.target() == .MacOs { 80.0 } else { 12.0 }, right: 12.0 }
     v.row("bar", ui.Box { h: .Fixed { pt: TOOLBAR }, align: .Center, pad, gap: 4.0, style: panel }) { mut v =>
@@ -61,23 +73,22 @@ priv fn toolbar(s: Reader, mut v: ui.View<Action>, panel: ui.StyleId) {
         v.space()
         v.button_styled("previous", "‹", normal, .Previous)
         let label = if s.jumping { if s.target == 0 { "Page…" } else { "${s.target}  ↵" } } else { "${s.page}  /  ${s.pages}" }
-        v.button_styled("page", label, if s.jumping { active } else { normal }, .Jump)
+        v.button_styled("page", label, if s.jumping { active } else { counter }, .Jump)
         v.button_styled("next", "›", normal, .Next)
         v.space()
         v.button_styled("less", "−", normal, .Zoom(1.0 / 1.2))
         v.button_styled("scale", "${(s.scale * 100.0).round().to_u32()}%", normal, .FitPage)
         v.button_styled("more", "+", normal, .Zoom(1.2))
         v.button_styled("fit", "Width", if s.mode == .Width { active } else { normal }, .FitWidth)
-        v.button_styled("help", "?", if s.help { active } else { normal }, .Help)
+        if !s.markup.active { v.button_styled("help", "?", if s.help { active } else { normal }, .Help) }
     }
 }
 
 priv fn thumbnails(s: Reader, mut v: ui.View<Action>, panel: ui.StyleId) {
     let border = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(52, 48, 43, 1.0)), border_w: 1.5, radius: 6.0,
-        border: .Some(ui.Color.srgb(237, 188, 119, 1.0)),
+        bg: .Some(WINE), border_w: 1.5, radius: 6.0, border: .Some(SCARLET),
     })
-    let normal = v.style(ui.Style { radius: 6.0, hover_bg: .Some(ui.Color.srgb(48, 51, 54, 1.0)) })
+    let normal = v.style(ui.Style { radius: 6.0, hover_bg: .Some(CONTROL) })
     let rows = thumbnail_rows(s)
     v.row("pages", ui.Box { w: .Fixed { pt: RAIL }, h: .Fill, style: panel }) { mut v =>
         v.list("thumbnails", ui.Box { h: .Fill }, rows) { mut v =>
@@ -89,7 +100,14 @@ priv fn thumbnails(s: Reader, mut v: ui.View<Action>, panel: ui.StyleId) {
                         v.on_click(.Go(n))
                         if !s.thumbs.is_empty() {
                             let thumb = s.thumbs[n % s.thumbs.len()]
-                            if thumb.page == n { v.image("preview", thumb.size, thumb.image) }
+                            if thumb.page == n && s.markup.active {
+                                v.stack("marked", ui.Box { w: .Fixed { pt: thumb.size.w }, h: .Fixed { pt: thumb.size.h } }) { mut v =>
+                                    v.image("preview", thumb.size, thumb.image)
+                                    v.col("overlay", ui.Box { h: .Fill }) { mut v =>
+                                        draw_markup(mut v, Sheet { tile: thumb, full: thumb.size, x: 0.0, y: 0.0 }, s.markup)
+                                    }
+                                }
+                            } else if thumb.page == n { v.image("preview", thumb.size, thumb.image) }
                         }
                         v.label("$n")
                     }
@@ -99,7 +117,7 @@ priv fn thumbnails(s: Reader, mut v: ui.View<Action>, panel: ui.StyleId) {
         if rail_limit(s) > 0.0 {
             v.col("track", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fill }) { mut v =>
                 let _ = v.paint_rect(ui.PaintRect {
-                    at: scroll_handle(s), fill: ui.Color.srgb(151, 157, 163, 0.75), radius: 2.5,
+                    at: scroll_handle(s), fill: MUTED, radius: 2.5,
                 })
             }
             v.on_input { move e =>
@@ -121,16 +139,19 @@ priv fn thumbnails(s: Reader, mut v: ui.View<Action>, panel: ui.StyleId) {
 }
 
 priv fn draw(s: Reader, mut v: ui.View<Action>) {
+    if s.markup.active { v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, .UndoInk) }
     if s.deleting || !s.web.is_empty() {
         v.key(.Escape, ui.Mods {}, .Escape)
         if s.deleting && s.cut.is_none() { v.key(.Enter, ui.Mods {}, .ReviewCut) }
     } else if s.naming {
         v.key(.Escape, ui.Mods {}, .Escape)
         v.key(.Enter, ui.Mods {}, .SaveBookmark)
-    } else if s.search.open {
+    } else if s.search.open || s.filtering_marks {
         v.key(.Escape, ui.Mods {}, .Escape)
-        v.key(.Enter, ui.Mods {}, .Match(false))
-        v.key(.Enter, ui.Mods { shift: true }, .Match(true))
+        if s.search.open {
+            v.key(.Enter, ui.Mods {}, .Match(false))
+            v.key(.Enter, ui.Mods { shift: true }, .Match(true))
+        }
         v.key(.Char { ch: 'w' }, ui.Mods { cmd: true }, .Quit)
     } else { shortcuts(mut v) }
     // Blood maps Linux Control to the same primary modifier as macOS Command.
@@ -145,8 +166,8 @@ priv fn draw(s: Reader, mut v: ui.View<Action>) {
         v.key(.Char { ch: '=' }, primary, .Zoom(1.2))
         v.key(.Char { ch: '-' }, primary, .Zoom(1.0 / 1.2))
     }
-    let background = v.style(ui.Style { bg: .Some(ui.Color.srgb(24, 26, 28, 1.0)) })
-    let panel = v.style(ui.Style { bg: .Some(ui.Color.srgb(34, 37, 40, 1.0)) })
+    let background = v.style(ui.Style { bg: .Some(CANVAS) })
+    let panel = v.style(ui.Style { bg: .Some(PANEL) })
     // The page raster and the list's clipping region both depend on the
     // viewport. Rebuild them together instead of live-stretching an old frame.
     let body_height = (v.height() - TOOLBAR - ACTION_BAR).max(1.0)
@@ -165,7 +186,9 @@ priv fn draw(s: Reader, mut v: ui.View<Action>) {
                     v.label("Cmd / Ctrl + or −     Zoom     ·     0     Fit page     ·     F     Fit width")
                     v.label("Cmd / Ctrl F     Find     ·     Enter / Shift Enter     Next / previous match")
                     v.label("Drag to select  ·  Shift H  Highlight  ·  Cmd / Ctrl C  Copy")
+                    v.label("A     Draw & redact     ·     Cmd / Ctrl Z     Undo stroke")
                     v.label("B     New bookmark     ·     M     Bookmarks and highlights")
+                    v.label("/     Search marks by text or page:12     ·     Export Markdown beside the PDF")
                     v.label("O     Recent books     ·     T     Pages     ·     Q     Quit")
                     v.button("close", "Close  (Esc)", .Escape)
                 } else if !s.sheets.is_empty() {

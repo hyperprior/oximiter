@@ -13,7 +13,7 @@ final class Book {
     private var pendingPage: Int?
     private var debounce: Task<Void, Never>?
 
-    init(store: ReadingStore, state: ReadingState, report: @escaping (Error) -> Void) throws {
+    init(store: ReadingStore, state: ReadingState, destination: Int? = nil, report: @escaping (Error) -> Void) throws {
         guard let pdf = PDFDocument(url: store.file.url), !pdf.isLocked, pdf.pageCount > 0 else {
             throw ReadingError("This PDF is locked, empty or unreadable.")
         }
@@ -21,8 +21,10 @@ final class Book {
         self.state = state
         self.report = report
         document = pdf
-        page = min(pageNumber(state.position) ?? 1, pdf.pageCount)
+        let resume = min(pageNumber(state.position) ?? 1, pdf.pageCount)
+        page = min(destination ?? resume, pdf.pageCount)
         canvas.open(pdf, at: page, highlights: state.highlights)
+        if page != resume { pendingPage = page }
     }
 
     func jump(_ number: Int, line: HighlightRect? = nil) {

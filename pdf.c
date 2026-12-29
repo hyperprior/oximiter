@@ -416,7 +416,17 @@ uint64_t ox_unicode_hits(uint64_t doc, uint32_t page, const char *bytes, size_t 
     return ox_pdf_find(doc, page, (const uint8_t *)query, length, NULL, 0);
 }
 
-int32_t ox_pdf_render(uint64_t doc, const RasterSpec *r, uint8_t *rgba, size_t len) {
+// Match the exported page during review. An existing PDF annotation can
+// itself be a removable black box covering text in the underlying page.
+static void render_base(PopplerPage *page, cairo_t *ctx) {
+#if POPPLER_CHECK_VERSION(25, 2, 0)
+    poppler_page_render_full(page, ctx, false, POPPLER_RENDER_ANNOTS_NONE);
+#else
+    poppler_page_render_for_printing_with_options(page, ctx, POPPLER_PRINT_DOCUMENT);
+#endif
+}
+
+static int32_t render_tile(uint64_t doc, const RasterSpec *r, uint8_t *rgba, size_t len, bool base) {
     if (len != (size_t)r->width * r->height * 4) return 0;
     PopplerPage *page = poppler_document_get_page(((Document *)(uintptr_t)doc)->pdf, r->page - 1);
     if (!page) return 0;
@@ -427,7 +437,8 @@ int32_t ox_pdf_render(uint64_t doc, const RasterSpec *r, uint8_t *rgba, size_t l
     cairo_paint(ctx);
     cairo_translate(ctx, -r->x, -r->y);
     cairo_scale(ctx, r->scale, r->scale);
-    poppler_page_render(page, ctx);
+    if (base) render_base(page, ctx);
+    else poppler_page_render(page, ctx);
     cairo_surface_flush(surface);
     int ok = cairo_status(ctx) == CAIRO_STATUS_SUCCESS && cairo_surface_status(surface) == CAIRO_STATUS_SUCCESS;
     cairo_destroy(ctx);
@@ -438,6 +449,14 @@ int32_t ox_pdf_render(uint64_t doc, const RasterSpec *r, uint8_t *rgba, size_t l
         uint8_t b = rgba[i]; rgba[i] = rgba[i + 2]; rgba[i + 2] = b;
     }
     return ok;
+}
+
+int32_t ox_pdf_render(uint64_t doc, const RasterSpec *r, uint8_t *rgba, size_t len) {
+    return render_tile(doc, r, rgba, len, false);
+}
+
+int32_t ox_pdf_render_base(uint64_t doc, const RasterSpec *r, uint8_t *rgba, size_t len) {
+    return render_tile(doc, r, rgba, len, true);
 }
 
 void ox_pdf_selection_free(uint64_t handle) {
@@ -593,3 +612,5 @@ uint64_t ox_pdf_select(uint64_t handle, uint32_t number, float x0, float y0, flo
     return (uintptr_t)s;
 }
 #endif
+
+#include "flatten.h"
